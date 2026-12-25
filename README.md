@@ -225,6 +225,7 @@ This covers the PyTorch implementation in this repository and not the original N
 - **Performance**
   - An evaluation of the displacements and their gradient is 4 to 7% slower in eager mode (625 stations). With `torch.compile` it is 3 to 15% slower, and 35% with strains at the surface.
 - **Added tests** for the fixes above. Agreement with the original FORTRAN output is unchanged within its tolerance of $10^{-9}$.
+- **Python 3.10 or later is now required.** Python 3.9 has reached end of life and is no longer tested.
 
 ### 0.2.1
 

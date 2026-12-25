@@ -8,7 +8,8 @@ version = "0.2.2"
 description = "PyTorch implementation of Okada's formulae for displacements and strains due to a point source or a rectangular fault"
 readme = "README.md"
 license = { file = "LICENSE" }
-requires-python = ">=3.9"
+# Python 3.9 reached end of life in October 2025 and is no longer tested.
+requires-python = ">=3.10"
 authors = [{ name = "Masayoshi Someya" }]
 keywords = ["okada", "dislocation", "crustal deformation", "geodesy", "pytorch",
             "automatic differentiation"]

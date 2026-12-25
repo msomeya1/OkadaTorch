@@ -53,7 +53,7 @@ would be capped at single-precision accuracy.
 ## Continuous integration
 
 `.github/workflows/test.yml` runs the suite on every push and pull request, on
-Python 3.9 (the floor declared in `pyproject.toml`) and 3.13. Nothing has to be
+Python 3.10 (the floor declared in `pyproject.toml`) and 3.13. Nothing has to be
 done by hand: a tick or a cross appears on the commit.
 
 The runners have no GPU, so the CUDA half skips itself. What CI does cover, and
@@ -61,8 +61,8 @@ a development machine does not, is the **clean install**: it builds the package
 from `pyproject.toml` alone, which is the only way to notice a dependency that
 happens to already be present locally.
 
-Verified before the workflow was committed: Python 3.9 + torch 2.8.0 and Python
-3.13 + torch 2.14.0 both give 232 passed, 12 skipped from a fresh virtualenv.
+Verified for 0.2.2, when the floor was raised from 3.9: Python 3.10 + torch
+2.14.1 gives 346 passed, 12 skipped, 2 xfailed from a fresh virtualenv.
 
 ## Performance contract
 

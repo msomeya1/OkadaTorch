@@ -18,7 +18,7 @@ jobs:
       matrix:
         # The floor declared in pyproject.toml and a current release.  Testing
         # the floor is the only thing that keeps `requires-python` honest.
-        python-version: ["3.9", "3.13"]
+        python-version: ["3.10", "3.13"]
 
     steps:
       - uses: actions/checkout@v4
