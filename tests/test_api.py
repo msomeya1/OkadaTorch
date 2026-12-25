@@ -78,9 +78,9 @@ def test_uniform_dtype_is_preserved(okada, device):
 
 
 def test_float32_works_but_warns(okada, device):
-    """D-2.  float32 is not rejected -- around 0.2% on the displacements, which
-    is fine next to a neural network -- but it is a choice worth making
-    knowingly, so it must not happen silently."""
+    """D-2.  float32 is not rejected -- about 1e-5 on the displacements of a
+    large fault, which is fine next to a neural network -- but it is a choice
+    worth making knowingly, so it must not happen silently."""
     coords = make_coords(device, dtype=torch.float32, with_z=True)
     params = make_params(device, dtype=torch.float32)
     with pytest.warns(UserWarning, match="float32"):
@@ -285,6 +285,34 @@ def test_scalar_coordinates_are_accepted(okada, device):
     params = make_params(device)
     out = okada.compute({"x": 12.0, "y": -34.0}, params, compute_strain=False)
     assert all(t.ndim == 0 for t in out)
+
+
+def _integer_coords(device, with_z):
+    """`make_coords` rounded to whole km, as float and as int64 tensors."""
+    coords = {k: v.round() for k, v in make_coords(device, with_z=with_z).items()}
+    return coords, {k: v.to(torch.int64) for k, v in coords.items()}
+
+
+@pytest.mark.parametrize("with_z", [False, True], ids=["surface", "depth"])
+def test_integer_coordinates_do_not_truncate_float_parameters(okada, device, with_z):
+    """Integer coordinate tensors used to fix the working dtype for everyone, so
+    `depth=6.5, dip=57.3` were cast to 6 and 57 and gave that fault's answer."""
+    floats, ints = _integer_coords(device, with_z)
+    params = {k: float(v) for k, v in make_params(device, dip=57.3).items()}
+    got = okada.compute(ints, params, compute_strain=True)
+    ref = okada.compute(floats, params, compute_strain=True)
+    assert all(t.dtype == torch.get_default_dtype() for t in got)
+    assert all(torch.equal(a, b) for a, b in zip(got, ref))
+
+
+def test_integer_coordinates_do_not_truncate_numpy_parameters(okada, device):
+    """The same with numpy scalars and 0-d arrays, which are cast, not promoted."""
+    floats, ints = _integer_coords(device, with_z=True)
+    params = {k: np.float64(v) for k, v in make_params(device, dip=57.3).items()}
+    params["depth"] = np.array(params["depth"])
+    got = okada.compute(ints, params, compute_strain=False)
+    ref = okada.compute(floats, params, compute_strain=False)
+    assert all(torch.equal(a, b) for a, b in zip(got, ref))
 
 
 # ---------------------------------------------------------------------------

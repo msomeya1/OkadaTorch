@@ -80,11 +80,19 @@ def _atan_ratio(numerator, denominator):
     |num| > |den| use atan(u) = sign(u) pi/2 - atan(1/u), which takes the
     same value but differentiates without dividing by the denominator.
     """
-    big = torch.abs(numerator) > torch.abs(denominator)
-    direct = torch.atan(_safe_div(numerator, denominator, ~big & (denominator != 0.0)))
+    abs_num, abs_den = torch.abs(numerator), torch.abs(denominator)
+    # Each form is kept a factor of 2 past the switch at |num| = |den|, so that
+    # both are valid there; the strict `<` also excludes a zero denominator.
+    # A compiler may evaluate a mask once per use with different rounding
+    # (fused multiply-add; XLA does, in OkadaJAX).  If the selecting mask
+    # `|num| > |den|` also guarded the divisions, a tie could select the form
+    # whose division had been blanked, an error of pi/4 (0.125 x slip).
+    direct = torch.atan(_safe_div(
+        numerator, denominator, abs_num < 2.0 * abs_den))
     inverse = (torch.sign(numerator) * torch.sign(denominator) * (torch.pi / 2)
-               - torch.atan(_safe_div(denominator, numerator, big)))
-    return torch.where(big, inverse, direct)
+               - torch.atan(_safe_div(
+                   denominator, numerator, abs_den < 2.0 * abs_num)))
+    return torch.where(abs_num > abs_den, inverse, direct)
 
 
 def _safe_log(value, keep, fill=0.0):
@@ -94,18 +102,26 @@ def _safe_log(value, keep, fill=0.0):
     return torch.where(keep, torch.log(safe), torch.full_like(safe, fill))
 
 
-def _dip_offset(SD, CD, delta=DIP_GRAD_FLOOR):
-    """Rotate (SD, CD) away from the vertical by a *constant* angle.
+def _dip_shift(SD, CD, delta=DIP_GRAD_FLOOR):
+    """cos and sin of the *constant* angle by which `_dip_offset` rotates (SD, CD).
 
-    Returns sin/cos of a dip shifted by a fixed amount, so `d(CD_off)/d(dip) =
-    -SD_off` follows from the chain rule; the shift carries no gradient itself.
     The sign is chosen so the rotation always moves away from cos(dip) = 0.
     """
     one = torch.ones_like(CD)
     sign_cd = torch.where(CD >= 0.0, one, -one)
     sign_sd = torch.where(SD >= 0.0, one, -one)
     angle = -sign_cd * sign_sd * delta            # constant w.r.t. autograd
-    c, s = torch.cos(angle), torch.sin(angle)
+    return torch.cos(angle), torch.sin(angle)
+
+
+def _dip_offset(SD, CD, shift=None):
+    """Rotate (SD, CD) away from the vertical by a *constant* angle.
+
+    Returns sin/cos of a dip shifted by a fixed amount, so `d(CD_off)/d(dip) =
+    -SD_off` follows from the chain rule; the shift carries no gradient itself.
+    `shift` is `_dip_shift(SD, CD)`, for a caller that has it already.
+    """
+    c, s = _dip_shift(SD, CD) if shift is None else shift
     return SD * c + CD * s, CD * c - SD * s
 
 
@@ -127,12 +143,31 @@ def _surrogate_grad(use_surrogate, value, surrogate):
                        value)
 
 
-def _srectg_A_inclined(ALP, XI, ET, Q, SD, CD, R, X, RD, Y, DLE):
+def _sqrt_zero_grad(value):
+    """`sqrt(value)` whose derivative is 0, not inf, where `value` is 0."""
+    positive = value > 0.0
+    safe = torch.where(positive, value, torch.ones_like(value))
+    return torch.where(positive, torch.sqrt(safe), torch.zeros_like(value))
+
+
+def _axis_term(XI, ET, X):
+    """Zero, with the XI derivative -sign(ET) where X = sqrt(XI**2 + Q**2) is 0.
+
+    At XI = Q = 0 both arguments of the arctangent of A5 / AI4 vanish and
+    `_atan_ratio` returns a zero derivative.  Near there it is
+    g(direction) - sign(ET)*XI*CD/(2*RD) + O(X**2); g cancels between the two ET
+    corners, the linear term does not.  It is zero at X = 0, so adding it changes
+    only the derivative.  This is its part that does not depend on the dip.
+    """
+    return torch.where(X == 0.0, -torch.sign(ET) * XI, torch.zeros_like(XI))
+
+
+def _srectg_A_inclined(ALP, XI, ET, Q, SD, CD, R, X, RD, Y, DLE, axis):
     """A1, A3, A4, A5 of `_SRECTG`, inclined-fault form.  `CD` must be non-zero."""
     TD = SD / CD
-    A5 = ALP * 2.0 / CD * _atan_ratio(
+    A5 = ALP * 2.0 / CD * (_atan_ratio(
         ET * (X + Q * CD) + X * (R + X) * SD, XI * (R + X) * CD
-    )
+    ) + axis * CD * (0.5 / RD))
     A4 =  ALP / CD * (torch.log(RD) - SD * DLE)
     A3 =  ALP * ( Y / RD / CD - DLE) + TD * A4
     A1 = -ALP / CD * XI / RD         - TD * A5
@@ -149,12 +184,12 @@ def _srectg_BC_inclined(ALP, XI, XI2, Q, SD, CD, RD, Y, RRD, RRE):
     return B1, B2, C1, C3
 
 
-def _ub_AI_inclined(XI, ET, Q, SD, CD, SDCD, R, X, RD, Y, ALE):
+def _ub_AI_inclined(XI, ET, Q, SD, CD, SDCD, R, X, RD, Y, ALE, axis):
     """AI3, AI4 of `_UB`, inclined-fault form.  `CD` must be non-zero."""
     CDCD = CD**2
-    AI4 = 1.0 / CDCD * (XI / RD * SDCD + 2.0 * _atan_ratio(
+    AI4 = 1.0 / CDCD * (XI / RD * SDCD + 2.0 * (_atan_ratio(
         ET * (X + Q * CD) + X * (R + X) * SD, XI * (R + X) * CD
-    ))
+    ) + axis * CD * (0.5 / RD)))
     AI3 = (Y * CD / RD - ALE + SD * torch.log(RD)) / CDCD
     return AI3, AI4
 
@@ -178,8 +213,14 @@ def _snap(value, scale):
     value = torch.as_tensor(value)
     # value + (-value) is exactly zero, and the gradient passes through: the
     # formulas downstream are differentiated at zero instead of seeing a constant.
-    small = torch.abs(value) < _rel_eps(value) * scale
-    return value + torch.where(small, -value, torch.zeros_like(value)).detach()
+    return value + _snap_offset(value, scale)
+
+
+def _snap_offset(value, scale):
+    """What `_snap` adds to `value`; constant w.r.t. autograd."""
+    value = value.detach()
+    return torch.where(torch.abs(value) < _rel_eps(value) * scale,
+                       -value, torch.zeros_like(value))
 
 
 def _on_fault_edge(XI0, XI1, ET0, ET1, Q, scale):
@@ -190,7 +231,11 @@ def _on_fault_edge(XI0, XI1, ET0, ET1, Q, scale):
     reaching the surface behaves the same through either formulation.  `scale`
     is the fault dimensions.
     """
-    xi0, xi1, et0, et1, q = (_snap(v, scale) for v in (XI0, XI1, ET0, ET1, Q))
+    return _is_edge(*(_snap(v, scale) for v in (XI0, XI1, ET0, ET1, Q)))
+
+
+def _is_edge(xi0, xi1, et0, et1, q):
+    """The test of `_on_fault_edge`, on coordinates that are already snapped."""
     return torch.logical_and(q == 0.0, torch.logical_or(
         torch.logical_and(xi0 * xi1 <= 0.0, et0 * et1 == 0.0),
         torch.logical_and(et0 * et1 <= 0.0, xi0 * xi1 == 0.0),
@@ -213,7 +258,8 @@ def _blank_where(flag, tensors):
     return [torch.where(flag, torch.zeros_like(t), t) for t in tensors]
 
 
-def _SRECTG(ALP, XI, ET, Q, SD, CD, DISL1, DISL2, DISL3, compute_strain):
+def _SRECTG(ALP, XI, ET, Q, SD, CD, DISL1, DISL2, DISL3, compute_strain,
+            xi_line=0.0, et_line=0.0, dip_shift=None):
     """
     Indefinite integral of surface displacements, strains and tilts
     due to finite fault in a semi-infinite medium.
@@ -232,6 +278,11 @@ def _SRECTG(ALP, XI, ET, Q, SD, CD, DISL1, DISL2, DISL3, compute_strain):
     compute_strain : bool
         Option to calculate the spatial derivative of the displacement.
         New in the PyTorch implementation.
+    xi_line, et_line : float or array
+        Squared distances to the lines ET = Q = 0 and XI = Q = 0 below which their
+        negative extensions count as reached (see `SRECTF`).
+    dip_shift : tuple of tensor, optional
+        `_dip_shift(SD, CD)`, the same for all four corners.
 
     Returns
     -------
@@ -269,33 +320,37 @@ def _SRECTG(ALP, XI, ET, Q, SD, CD, DISL1, DISL2, DISL3, compute_strain):
     R = torch.sqrt(R2)
     D = ET * SD - Q * CD
     Y = ET * CD + Q * SD
-    RET = R + ET
-    RET = torch.where(
-        RET < 0.0,
-        0.0,
-        RET
-    )
+    # R + ET and R + XI without cancellation.  For ET < 0 (XI < 0) use
+    # (XI**2 + Q**2) / (R - ET) and (ET**2 + Q**2) / (R - XI), the same
+    # quantities computed to full precision.
+    one = torch.ones_like(R)
+    et_neg, xi_neg = ET < 0.0, XI < 0.0
+    RpET = R + ET
+    RmET = torch.where(et_neg, R - ET, one)        # 1 where unused, never 0
+    XQ2 = XI2 + Q2
+    RET = torch.where(et_neg, XQ2 / RmET, RpET)
+    RpXI = R + XI
+    RmXI = torch.where(xi_neg, R - XI, one)
+    RXI = torch.where(xi_neg, (ET2 + Q2) / RmXI, RpXI)
     RD = R + D
 
     SD = _as_tensor_like(SD, R)
     CD = _as_tensor_like(CD, R)
 
-    ret_nonzero = RET != 0.0
+    ret_nonzero = (RET > 0.0) & (XQ2 >= et_line)
     TT = _atan_ratio(XI * ET, Q * R)        # zero at Q == 0, as in the FORTRAN
     RE = _safe_div(1.0, RET, ret_nonzero)
-    DLE = torch.where(
-        ret_nonzero,
-        _safe_log(RET, ret_nonzero),
-        -_safe_log(R - ET, ~ret_nonzero)
-    )
+    DLE = torch.where(ret_nonzero,
+                    torch.log(torch.where(ret_nonzero, RET, one)), -torch.log(RmET))
     # RRX = 1/(R(R+XI)) diverges on the negative extension of the fault edge.
-    # The 1992 routines set the identical quantity (X11) to zero there, so the
-    # same value is used rather than the unit-dependent constant the first port
-    # invented.  The choice is unobservable anyway: R + XI = 0 forces ET = Q = 0
-    # (R >= |XI|), hence Y = D = 0, and every use of RRX below carries one of
-    # those as a factor.
-    rrx_regular = (R + XI) >= _rel_eps(R) * R
-    RRX = _safe_div(1.0, R * (R + XI), rrx_regular)
+    # Y*Q*RRX and D*Q*RRX stay of order one there and cancel between the two XI
+    # corners, so both corners must drop them together: `xi_line` comes from the
+    # nearer corner and is shared.  Dropping them within sqrt(eps) * (distance to
+    # the nearer corner) of the line changes the displacement by O(eps) and
+    # removes the eps/rho rounding noise from the strain.
+    rho2 = ET2 + Q2
+    rrx_regular = ~xi_neg | (rho2 > xi_line)        # implies RXI > 0
+    RRX = _safe_div(1.0, R * RXI, rrx_regular)
 
     RRE = RE / R
 
@@ -305,12 +360,13 @@ def _SRECTG(ALP, XI, ET, Q, SD, CD, DISL1, DISL2, DISL3, compute_strain):
     # vertical formula wins, so the selected values are unchanged.
     vertical = CD == 0.0
     CD_safe = torch.where(vertical, torch.ones_like(CD), CD)
-    X = torch.sqrt(XI2 + Q2)
+    X = _sqrt_zero_grad(XI2 + Q2)
+    axis = _axis_term(XI, ET, X)
 
     # INCLINED FAULT
     TD = SD / CD_safe
     A1_inclined, A3_inclined, A4_inclined, A5_inclined = _srectg_A_inclined(
-        ALP, XI, ET, Q, SD, CD_safe, R, X, RD, Y, DLE)
+        ALP, XI, ET, Q, SD, CD_safe, R, X, RD, Y, DLE, axis)
 
     # VERTICAL FAULT
     RD2 = RD**2
@@ -330,12 +386,12 @@ def _SRECTG(ALP, XI, ET, Q, SD, CD, DISL1, DISL2, DISL3, compute_strain):
     # C-terms need this because they are where 1/CD appears, and therefore where
     # the 1/CD divergences have to cancel.
     ill_conditioned = torch.abs(CD) < DIP_GRAD_FLOOR
-    SD_off, CD_off = _dip_offset(SD, CD)
+    SD_off, CD_off = _dip_offset(SD, CD, dip_shift)
     D_off  = ET * SD_off - Q * CD_off
     Y_off  = ET * CD_off + Q * SD_off
     RD_off = R + D_off
     A1_surr, A3_surr, A4_surr, A5_surr = _srectg_A_inclined(
-        ALP, XI, ET, Q, SD_off, CD_off, R, X, RD_off, Y_off, DLE)
+        ALP, XI, ET, Q, SD_off, CD_off, R, X, RD_off, Y_off, DLE, axis)
 
     A1 = _surrogate_grad(ill_conditioned, A1_value, A1_surr)
     A3 = _surrogate_grad(ill_conditioned, A3_value, A3_surr)
@@ -391,13 +447,14 @@ def _SRECTG(ALP, XI, ET, Q, SD, CD, DISL1, DISL2, DISL3, compute_strain):
 
     if compute_strain:
         U11 = U11 + UN * (XI2 * Q * AET - B1 * SD)
+        # D / rho2 cancels between the two XI corners like the terms in RRX.
         # D / (ET2 + Q2) is 0/0 for a station on the fault-edge line (ET = Q = 0).
         # The original FORTRAN never evaluates it there because the whole
         # strike-slip block sits behind `IF(DISL1.NE.0)`; now that the block is
         # unconditional the division has to be guarded explicitly, otherwise
         # DISL1 = 0 would turn a finite result into 0 * nan.
-        et2q2_nonzero = (ET2 + Q2) != 0.0
-        U12 = U12 + UN * (XI2 * XI * (_safe_div(D, ET2 + Q2, et2q2_nonzero) / R3
+        et2q2_nonzero = rho2 > xi_line
+        U12 = U12 + UN * (XI2 * XI * (_safe_div(D, rho2, et2q2_nonzero) / R3
                                       - AET * SD) - B2 * SD)
         U21 = U21 + UN * (XI * Q / R3 * CD + (XI * Q2 * AET - B2) * SD)
         U22 = U22 + UN * (Y * Q / R3 * CD + (Q * SD * (Q2 * AET - 2.0 * RRE) - (XI2 + ET2) / R3 * CD - B4) * SD)
@@ -1022,9 +1079,10 @@ def _UB(XI, ET, Q, DISL1, DISL2, DISL3, C0, C2, compute_strain):
     CD_safe = torch.where(vertical, torch.ones_like(CD), CD)
     CDCD_safe = CD_safe**2
 
-    X = torch.sqrt(XI2 + Q2)
+    X = _sqrt_zero_grad(XI2 + Q2)
+    axis = _axis_term(XI, ET, X)
     AI3_inclined, AI4_inclined = _ub_AI_inclined(
-        XI, ET, Q, SD, CD_safe, SDCD, R, X, RD, Y, ALE)
+        XI, ET, Q, SD, CD_safe, SDCD, R, X, RD, Y, ALE, axis)
 
     AI3_vertical = (ET / RD + Y * Q / RD2 - ALE) / 2.0
     AI4_vertical = XI * Y / RD2 / 2.0
@@ -1039,7 +1097,7 @@ def _UB(XI, ET, Q, DISL1, DISL2, DISL3, C0, C2, compute_strain):
     Y_off  = ET * CD_off + Q * SD_off
     RD_off = R + D_off
     AI3_surr, AI4_surr = _ub_AI_inclined(
-        XI, ET, Q, SD_off, CD_off, SD_off * CD_off, R, X, RD_off, Y_off, ALE)
+        XI, ET, Q, SD_off, CD_off, SD_off * CD_off, R, X, RD_off, Y_off, ALE, axis)
 
     AI3 = _surrogate_grad(ill_conditioned, AI3_value, AI3_surr)
     AI4 = _surrogate_grad(ill_conditioned, AI4_value, AI4_surr)
@@ -1437,12 +1495,9 @@ class FaultGeometry(NamedTuple):
 def fault_geometry(XI, ET, Q, SD, CD, KXI, KET):
     """Station geometry for one corner of the rectangle.
 
-    `KXI` / `KET` = 1 mark R+XI / R+ET as negligible next to R.  Coordinates
-    negligible next to R are snapped to zero.
+    `KXI` / `KET` = 1 mark R+XI / R+ET as negligible next to R.  The caller
+    snaps the coordinates and shares the flags between the corners.
     """
-    scale = torch.sqrt(XI**2 + ET**2 + Q**2)
-    XI, ET, Q = (_snap(v, scale) for v in (XI, ET, Q))
-
     XI2, ET2, Q2 = XI**2, ET**2, Q**2
     R2 = XI2 + ET2 + Q2
     R = torch.sqrt(R2)
@@ -1453,7 +1508,7 @@ def fault_geometry(XI, ET, Q, SD, CD, KXI, KET):
     TT = _atan_ratio(XI * ET, Q * R)        # zero at Q == 0, as in the FORTRAN
 
     # Denominators are sanitised before the division; see `_safe_div`.
-    RXI = R + XI
+    RXI = torch.where(XI >= 0.0, R + XI, _safe_div(ET2 + Q2, R - XI, XI < 0.0))
     kxi_regular = KXI != 1
     ALX = torch.where(kxi_regular,
                       _safe_log(RXI, kxi_regular),
@@ -1461,7 +1516,7 @@ def fault_geometry(XI, ET, Q, SD, CD, KXI, KET):
     X11 = _safe_div(1.0, R * RXI, kxi_regular)
     X32 = torch.where(kxi_regular, (R + RXI) * X11**2 / R, torch.zeros_like(R))
 
-    RET = R + ET
+    RET = torch.where(ET >= 0.0, R + ET, _safe_div(XI2 + Q2, R - ET, ET < 0.0))
     ket_regular = KET != 1
     ALE = torch.where(ket_regular,
                       _safe_log(RET, ket_regular),

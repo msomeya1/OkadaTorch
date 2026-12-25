@@ -34,11 +34,16 @@ def _common_dtype(tensors):
     `torch.from_numpy` gives float64 while `torch.tensor(30.0)` gives float32, so
     a mixture is what the ordinary numpy-to-torch idiom produces.  Promoting
     cannot lose precision; it was demotion -- the old behaviour, where `coords`
-    decided for everyone -- that silently did.
+    decided for everyone -- that silently did.  An all-integer (or boolean)
+    input is lifted to the default floating dtype, or a parameter such as
+    `depth=2.9` would be truncated to 2 by the cast.
     """
     if not tensors:
         return torch.get_default_dtype()
-    return functools.reduce(torch.promote_types, (t.dtype for t in tensors))
+    dtype = functools.reduce(torch.promote_types, (t.dtype for t in tensors))
+    if not (dtype.is_floating_point or dtype.is_complex):
+        dtype = torch.get_default_dtype()
+    return dtype
 
 
 def _validate(coords, params, fault_origin="topleft", nu=0.25):
@@ -106,12 +111,13 @@ def _validate(coords, params, fault_origin="topleft", nu=0.25):
     if used_dtype in (torch.float32, torch.float16, torch.bfloat16):
         warnings.warn(
             f"OkadaTorch is running in {used_dtype}. On a large fault this "
-            f"costs up to around 0.2% on the displacements and leaves the gradients "
-            f"good to three or four digits, which is usually fine alongside a "
-            f"neural network, but a small fault far from the stations can be "
-            f"off by a few percent. Prefer float64 for such a fault, for one that is shallow "
-            f"compared with its own dimensions, or when the gradients "
-            f"themselves are the result.",
+            f"costs up to about 2e-5 (relative) on the displacements and their "
+            f"gradients, which is usually fine alongside a neural network, but the "
+            f"error grows for a small fault far from the stations, and rapidly as "
+            f"a fault approaches vertical (a few percent at 0.1 degrees from "
+            f"vertical on a large fault, more on a small one). Prefer float64 for "
+            f"such a fault, for one that is shallow compared with its own "
+            f"dimensions, or when the gradients themselves are the result.",
             stacklevel=3)
 
     shapes = {k: tuple(coords[k].shape) for k in ("x", "y", "z") if k in coords}

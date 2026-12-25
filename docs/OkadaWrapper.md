@@ -314,7 +314,10 @@ Invalid input raises `ValueError` (not `AssertionError`). The checks are:
 - one device across all inputs
 
 Dtypes need not match: they are promoted to the widest one supplied, as in any
-torch expression. `float32` throughout is accepted but warns.
+torch expression. If every tensor supplied is an integer (or boolean) tensor, the
+default floating dtype (`torch.get_default_dtype()`) is used instead, so that a
+parameter such as `depth=2.9` is not truncated. `float32` throughout is accepted
+but warns.
 
 
 

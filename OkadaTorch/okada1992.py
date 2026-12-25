@@ -1,6 +1,6 @@
 import torch
 from .utils import (_UA0, _UB0, _UC0, _UA, _UB, _UC, PI2, _blank_where,
-                    _dummy_where, _length_scale, _on_fault_edge, _rel_eps, _snap,
+                    _dummy_where, _length_scale, _on_fault_edge, _snap,
                     fault_geometry, medium_constants, point_geometry)
 
 
@@ -240,21 +240,18 @@ def DC3D(ALPHA, X, Y, Z, DEPTH, DIP, AL1, AL2, AW1, AW2, DISL1, DISL2, DISL3,
 
     
     ## ON NEGATIVE EXTENSION OF FAULT EDGE
-    R12 = torch.sqrt(XI[0]**2 + ET[1]**2 + Q**2)
-    R21 = torch.sqrt(XI[1]**2 + ET[0]**2 + Q**2)
-    R22 = torch.sqrt(XI[1]**2 + ET[1]**2 + Q**2)
 
-    # R + xi and R + eta vanish on the negative extension of a fault edge; the
-    # meaningful test is against R itself.
-    eps = _rel_eps(X)
+    # Distance to the edge line against the nearer corner, so that both corners
+    # of an edge always take the same branch.
+    eps = torch.finfo(X.dtype).eps
     KXI[0] = torch.where(
-        torch.logical_and(XI[0] < 0.0, R21 + XI[1] < eps * R21), 1, 0)
+        torch.logical_and(XI[0] < 0.0, ET[0]**2 + Q**2 <= eps * XI[0]**2), 1, 0)
     KXI[1] = torch.where(
-        torch.logical_and(XI[0] < 0.0, R22 + XI[1] < eps * R22), 1, 0)
+        torch.logical_and(XI[0] < 0.0, ET[1]**2 + Q**2 <= eps * XI[0]**2), 1, 0)
     KET[0] = torch.where(
-        torch.logical_and(ET[0] < 0.0, R12 + ET[1] < eps * R12), 1, 0)
+        torch.logical_and(ET[0] < 0.0, XI[0]**2 + Q**2 <= eps * ET[0]**2), 1, 0)
     KET[1] = torch.where(
-        torch.logical_and(ET[0] < 0.0, R22 + ET[1] < eps * R22), 1, 0)
+        torch.logical_and(ET[0] < 0.0, XI[1]**2 + Q**2 <= eps * ET[0]**2), 1, 0)
     
     for K in range(2):
         for J in range(2):
@@ -311,21 +308,18 @@ def DC3D(ALPHA, X, Y, Z, DEPTH, DIP, AL1, AL2, AW1, AW2, DISL1, DISL2, DISL3,
     
     
     ## ON NEGATIVE EXTENSION OF FAULT EDGE
-    R12 = torch.sqrt(XI[0]**2 + ET[1]**2 + Q**2)
-    R21 = torch.sqrt(XI[1]**2 + ET[0]**2 + Q**2)
-    R22 = torch.sqrt(XI[1]**2 + ET[1]**2 + Q**2)
     
-    # R + xi and R + eta vanish on the negative extension of a fault edge; the
-    # meaningful test is whether they are negligible next to R itself.
-    eps = _rel_eps(X)
+    # Distance to the edge line against the nearer corner, so that both corners
+    # of an edge always take the same branch.
+    eps = torch.finfo(X.dtype).eps
     KXI[0] = torch.where(
-        torch.logical_and(XI[0] < 0.0, R21 + XI[1] < eps * R21), 1, 0)
+        torch.logical_and(XI[0] < 0.0, ET[0]**2 + Q**2 <= eps * XI[0]**2), 1, 0)
     KXI[1] = torch.where(
-        torch.logical_and(XI[0] < 0.0, R22 + XI[1] < eps * R22), 1, 0)
+        torch.logical_and(XI[0] < 0.0, ET[1]**2 + Q**2 <= eps * XI[0]**2), 1, 0)
     KET[0] = torch.where(
-        torch.logical_and(ET[0] < 0.0, R12 + ET[1] < eps * R12), 1, 0)
+        torch.logical_and(ET[0] < 0.0, XI[0]**2 + Q**2 <= eps * ET[0]**2), 1, 0)
     KET[1] = torch.where(
-        torch.logical_and(ET[0] < 0.0, R22 + ET[1] < eps * R22), 1, 0)
+        torch.logical_and(ET[0] < 0.0, XI[1]**2 + Q**2 <= eps * ET[0]**2), 1, 0)
     
 
 

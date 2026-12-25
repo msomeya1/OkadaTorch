@@ -1,6 +1,6 @@
 import torch
-from .utils import (PI2, _SRECTG, _blank_where, _dummy_where, _length_scale,
-                    _on_fault_edge, _rel_eps)
+from .utils import (PI2, _SRECTG, _as_tensor_like, _blank_where, _dip_shift,
+                    _dummy_where, _is_edge, _length_scale, _on_fault_edge, _snap_offset)
 
 
 def SPOINT(ALP, X, Y, D, SD, CD, DISL1, DISL2, DISL3,
@@ -243,22 +243,41 @@ def SRECTF(ALP, X, Y, DEP, AL, AW, SD, CD, DISL1, DISL2, DISL3,
 
     # Same singular-case test that DC3D uses, so the surface and the depth
     # formulation agree on which stations are unusable.
-    singular = _on_fault_edge(X, X - AL, P, P - AW, Q,
-                              _length_scale(AL, AW, reference=X))
+    scale = _length_scale(AL, AW, reference=X)
+    xi, et = [X, X - AL], [P, P - AW]
+    dxi, det = [[_snap_offset(v, scale) for v in w] for w in (xi, et)]
+    dq = _snap_offset(Q, scale)
+    singular = _is_edge(*[v + d for v, d in zip(xi, dxi)],
+                        *[v + d for v, d in zip(et, det)], Q + dq)
+
+    # XI, ET and Q are snapped, as DC3D does.  A rounding error away from the line
+    # XI = Q = 0 or ET = Q = 0 the derivatives at one corner are ~1/distance, and
+    # their cancellation between the corners leaves no digits.
+    Q = Q + dq
     IRET = torch.where(singular, 1, torch.zeros_like(X, dtype=torch.int))
 
 
+    # How close to the extension of a fault edge counts as on it, from the nearer
+    # corner and shared, so that all corners take the same branch in `_SRECTG`.
+    # Zero (guard off) between the two ends of the edge.
+    eps = torch.finfo(X.dtype).eps
+    xi_line = eps * torch.where(X < 0.0, X, (X - AL).clamp(min=0.0))**2
+    et_line = eps * torch.maximum(P, P - AW).clamp(max=0.0)**2
+
+    dip_shift = _dip_shift(_as_tensor_like(SD, X), _as_tensor_like(CD, X))
+
     for K in [1, 2]:
-        ET = (P if (K == 1) else P - AW)
+        ET = (P if (K == 1) else P - AW) + det[K - 1]
         for J in [1, 2]:
-            XI = (X if (J == 1) else X - AL)
+            XI = (X if (J == 1) else X - AL) + dxi[J - 1]
             SIGN = (1.0 if (J + K != 3) else -1.0)
 
             # Dummy geometry for the singular stations; see `_dummy_where`.
             XI_s, ET_s, Q_s = _dummy_where(singular, XI, ET, Q)
 
             DU = _SRECTG(
-                ALP, XI_s, ET_s, Q_s, SD, CD, DISL1, DISL2, DISL3, compute_strain
+                ALP, XI_s, ET_s, Q_s, SD, CD, DISL1, DISL2, DISL3, compute_strain,
+                xi_line, et_line, dip_shift
             )
 
             for I in range(N_variable):

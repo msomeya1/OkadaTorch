@@ -222,6 +222,74 @@ def test_gradient_on_the_extension_of_a_fault_edge(okada, dip, x, y, z):
             _assert_close(ad, fd, f"d/d({name})")
 
 
+# In the plane of the fault *and* level with one of its ends (XI = Q = 0) both
+# arguments of the arctangent in A5 / AI4 vanish.  The station is regular, but
+# reverse mode returned nan there, and forward mode (like a mere zero derivative
+# for sqrt(XI**2 + Q**2)) a finite but wrong derivative along the strike: by
+# O(1) for an inclined fault, by a factor 1/DIP_GRAD_FLOOR for a vertical one.
+# With an oblique strike the line is reached only to rounding; the gradient must
+# not depend on that.
+END_LINE_CASES = [(dip, strike, along, z)
+                  for dip, strike in ((90.0, 0.0), (90.0, 90.0), (90.0, 30.0),
+                                      (50.0, 0.0), (50.0, 30.0), (130.0, 45.0))
+                  for along in (0.0, 10.0) for z in (None, -1.0)] + [(90.0, 0.0, 0.0, -9.0)]
+
+
+@pytest.mark.parametrize("dip,strike,along,z", END_LINE_CASES)
+def test_gradient_in_the_fault_plane_level_with_a_fault_end(okada, dip, strike, along, z):
+    vertical = dip == 90.0
+    s, c = np.sin(np.radians(strike)), np.cos(np.radians(strike))
+    # Up-dip continuation of the fault (its mirror image, for z < 0).
+    across = 0.0 if vertical else (EDGE_FAULT["depth"] - (z or 0.0)) / np.tan(np.radians(dip))
+    x, y = along * s - across * c, along * c + across * s
+    T = lambda v: torch.tensor(v, dtype=torch.float64)
+    coords = {"x": T([x]), "y": T([y])}
+    if z is not None:
+        coords["z"] = T([z])
+    params = {k: T(v) for k, v in dict(EDGE_FAULT, dip=dip, strike=strike).items()}
+    for name in PARAM_NAMES:
+        if vertical and name == "dip":
+            continue        # a finite difference would cross the snap band at dip=90
+        fd = _fd_grad(okada, coords, params, name)
+        g = okada.gradient(coords, params, arg=name, compute_strain=False)
+        for mode, ad in (("reverse", _ad_grad(okada, coords, params, name)),
+                         ("forward", float((g[0] + 2.0 * g[1] + 3.0 * g[2]).sum()))):
+            if vertical:
+                # Loose, as above; absolute where the derivative nearly vanishes.
+                assert abs(ad - fd) < 1e-2 * max(abs(fd), abs(ad), 1e-2), \
+                    f"d/d({name}) {mode}: AD={ad!r} vs FD={fd!r}"
+            else:
+                _assert_close(ad, fd, f"d/d({name}) {mode}")
+
+
+# On the along-strike extension of the trace of a surface rupture (ET = Q = 0), ET
+# and Q used to be zero only up to rounding, and the derivatives at the two XI
+# corners, ~1/distance to that line, did not cancel: the gradient was off by up to
+# 100%, depending on how y*cos(dip) etc. happened to round.
+# (Vertical faults are left out: there the known DIP_GRAD_FLOOR error, README Remark
+# 4, reaches 2% of a small derivative one kilometre off the fault end.)
+TRACE_LINE_CASES = [(dip, strike, along) for dip in (20.0, 45.0) for strike in (0.0, 30.0)
+                    for along in (-100.0, -10.0, 11.0)]
+
+
+@pytest.mark.parametrize("dip,strike,along", TRACE_LINE_CASES)
+@pytest.mark.parametrize("z", [None, 0.0], ids=["surface", "depth"])
+def test_gradient_on_the_extension_of_a_surface_trace(okada, dip, strike, along, z):
+    s, c = np.sin(np.radians(strike)), np.cos(np.radians(strike))
+    T = lambda v: torch.tensor(v, dtype=torch.float64)
+    coords = {"x": T([along * s]), "y": T([along * c])}
+    if z is not None:
+        coords["z"] = T([z])
+    params = {k: T(v) for k, v in dict(EDGE_FAULT, dip=dip, strike=strike, depth=0.0).items()}
+    for name in PARAM_NAMES:
+        fd = _fd_grad(okada, coords, params, name)
+        g = okada.gradient(coords, params, arg=name, compute_strain=False)
+        for mode, ad in (("reverse", _ad_grad(okada, coords, params, name)),
+                         ("forward", float((g[0] + 2.0 * g[1] + 3.0 * g[2]).sum()))):
+            assert abs(ad - fd) < 1e-4 * max(abs(fd), abs(ad), 1e-5), \
+                f"d/d({name}) {mode}: AD={ad!r} vs FD={fd!r}"
+
+
 @pytest.mark.xfail(strict=True, reason="known limitation near a vertical fault "
                    "(README, Remark 4): gradients good to about 1e-3")
 @pytest.mark.parametrize("with_z", [False, True], ids=["surface", "depth"])
