@@ -13,7 +13,7 @@ Calculate surface displacement, strain, tilt due to buried point source in a sem
     - Source depth.
 - `SD, CD` : _float or torch.Tensor_
     - Sine, cosine of dip-angle. 
-    (CD=0.0, SD=+/-1.0 should be given for vertical fault.)
+    Any dip, vertical included (no special values are needed there).
 - `DISL1, DISL2, DISL3` : _float or torch.Tensor_
     - Strike-, dip- and tensile-dislocation.
 - `compute_strain` : _bool, default True_
@@ -183,7 +183,7 @@ Calculate surface displacements, strains and tilts due to rectangular fault in a
     - Length and width of fault.
 - `SD, CD` : _float or torch.Tensor_
     - Sine, cosine of dip-angle. 
-    (CD=0.0, SD=+/-1.0 should be given for vertical fault.)
+    Any dip, vertical included (no special values are needed there).
 - `DISL1, DISL2, DISL3` : _float or torch.Tensor_
     - Strike-, dip- and tensile-dislocation.
 - `compute_strain` : _bool, default True_

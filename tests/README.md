@@ -19,6 +19,8 @@ On a machine without a GPU, 232 pass and 12 skip; that is what CI runs.
 | `test_gradients.py` | 68 | AD gradients agree with central finite differences, for every parameter, on both the surface and the depth path. |
 | `test_singular_behaviour.py` | 135 | Values and gradients stay finite at ordinary geometries; singular geometries behave like the original. |
 | `test_api.py` | 133 | Shapes, dtypes, devices, immutability of the inputs, and input validation. |
+| `test_near_vertical.py` | 43 | Faults at and near vertical, and the other dips where sin or cos changes sign: continuity in `dip`, derivatives of every order through 90°, `float32`, the mirrored formulae for sin(dip) < 0. |
+| `test_near_vertical_reference.py` | 5 | `SRECTF` and the six changed terms of `DC3D` near vertical against a 100-digit evaluation of Okada's formulae (values and derivatives with respect to `dip`, `float64` and `float32`). |
 | `test_performance_contract.py` | 17 | Structural properties the speed rests on: one graph with no breaks, no host-device synchronisation, a bounded aten operation count, `vmap` over source parameters. |
 
 `test_fortran_reference.py` is what proves the maths is right. Everything else
@@ -38,7 +40,18 @@ those are exactly where the known bugs live.
 : Outputs of the *current* `OkadaWrapper` for 14 well-conditioned
   configurations. This does not prove correctness; it detects drift during
   refactoring. Singular geometries are deliberately excluded, because several
-  planned fixes are *meant* to change those values.
+  planned fixes are *meant* to change those values. The four `center`
+  configurations were recomputed with 0.2.2 for 0.3.0, with the fault centred at
+  30 km depth: the earlier ones reached above the surface, which `OkadaWrapper`
+  now flags (`IRET = 2`, all zero).
+
+`golden/near_vertical_reference.npz`
+: Okada's original inclined-fault formulae evaluated with mpmath (100 digits)
+  next to a vertical fault, $|\cos(\text{dip})|$ from $6 \times 10^{-17}$ to
+  $10^{-1}$: `SRECTF` as a whole and the six terms of `DC3D` that contain
+  $1/\cos(\text{dip})$, with their derivatives in `dip`. Used by
+  `test_near_vertical_reference.py`; mpmath is needed only to regenerate it
+  (`python tests/golden/generate_near_vertical_reference.py`).
 
 To regenerate (only when the reference itself must change -- review the diff):
 

@@ -53,13 +53,15 @@ def _case(name, device):
 #
 # If a deliberate change pushes a number past its budget, re-measure and raise
 # the budget in the same commit, so the new cost is recorded rather than hidden.
+# Last measured for v0.3.0 (one formula for every dip): 1611, 2885, 3836, 9284,
+# 176 and 735 in the order below.
 ATEN_OP_BUDGET = {
-    "surface_rect_disp":   1718,
-    "surface_rect_full":   3653,
-    "depth_rect_disp":     4321,
-    "depth_rect_full":    11310,
-    "surface_point_disp":   218,
-    "depth_point_disp":     908,
+    "surface_rect_disp":   2013,
+    "surface_rect_full":   3606,
+    "depth_rect_disp":     4795,
+    "depth_rect_full":    11605,
+    "surface_point_disp":   220,
+    "depth_point_disp":     918,
 }
 
 

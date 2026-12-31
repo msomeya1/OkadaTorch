@@ -1,7 +1,5 @@
 import torch
 
-from .utils import EPS_DIP, _surrogate_grad
-
 def setup(strike, dip, rake, slip, is_degree):
     """
     Calculate sine and cosine of angle variables.
@@ -23,13 +21,8 @@ def setup(strike, dip, rake, slip, is_degree):
         u_dip     = slip * torch.sin(rake)
 
 
-    # Snap a near-vertical dip, as `medium_constants` does.  torch.where rather
-    # than a Python `if`, which would reject a batched dip, break under vmap and
-    # force a torch.compile graph break; and on the value only, so d/d(dip)
-    # survives.
-    vertical = torch.abs(cd) < EPS_DIP
-    sd = _surrogate_grad(vertical, torch.where(vertical, torch.sign(sd), sd), sd)
-    cd = _surrogate_grad(vertical, torch.where(vertical, torch.zeros_like(cd), cd), cd)
+    # No rounding of a near-vertical dip, as in `medium_constants`: the
+    # rectangular-fault formulae hold at and next to cos(dip) = 0.
 
 
     return [ss, cs, sd, cd, u_strike, u_dip]

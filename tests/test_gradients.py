@@ -42,6 +42,22 @@ def _fd_grad(okada, coords, params, name, **kw):
     return (out[0] - out[1]) / (2.0 * h)
 
 
+def _fd_grad_into_the_medium(okada, coords, params, name, **kw):
+    """Second-order one-sided difference, stepping only towards +value.
+
+    For `depth` at a fault that reaches the surface: a central difference would
+    step above the surface, where the wrapper now returns zero (IRET = 2).
+    """
+    v0 = params[name].item()
+    h = 1e-5 * max(abs(v0), 1.0)
+    f = []
+    for s in (0.0, 1.0, 2.0):
+        p = {k: v.clone().detach() for k, v in params.items()}
+        p[name] = torch.full_like(p[name], v0 + s * h)
+        f.append(_functional(okada, coords, p, **kw).item())
+    return (-3.0 * f[0] + 4.0 * f[1] - f[2]) / (2.0 * h)
+
+
 def _assert_close(ad, fd, what):
     scale = max(abs(fd), abs(ad), 1e-12)
     err = abs(ad - fd) / scale
@@ -119,19 +135,17 @@ def test_gradient_wrt_slip_at_zero_slip(okada):
 
 @pytest.mark.parametrize("with_z", [False, True], ids=["surface", "depth"])
 def test_gradient_wrt_dip_at_vertical_fault(okada, with_z):
-    """A-3 regression.  d(u)/d(dip) is continuous through dip=90 (the vertical
-    formula is the analytic limit), so the value at 90 must be close to the value
-    just below it.
-
-    A finite difference cannot be used as the reference here: any step crosses
-    the |cos dip| < EPS_DIP snap band, so we compare against the AD gradient at
-    dip=89.5, which the tests above have already validated."""
+    """A-3 regression.  d(u)/d(dip) is continuous through dip=90, so the value
+    at 90 must be close to the value just below it, and (since v0.3.0, with no
+    rounding of a near-vertical dip) equal to a central difference across 90."""
     device = torch.device("cpu")
     coords = make_coords(device, with_z=with_z)
     near = _ad_grad(okada, coords, make_params(device, dip=89.5), "dip")
-    at90 = _ad_grad(okada, coords, make_params(device, dip=90.0), "dip")
+    params = make_params(device, dip=90.0)
+    at90 = _ad_grad(okada, coords, params, "dip")
     assert abs(at90 - near) < 0.2 * max(abs(near), 1e-12), \
         f"d/d(dip): {near!r} at dip=89.5 but {at90!r} at dip=90.0"
+    _assert_close(at90, _fd_grad(okada, coords, params, "dip"), "d/d(dip) at dip=90")
 
 
 @pytest.mark.parametrize("with_z", [False, True], ids=["surface", "depth"])
@@ -142,8 +156,9 @@ def test_gradient_wrt_dip_is_smooth_through_vertical(okada, with_z, dip):
     The inclined-fault formulae compute d/d(dip) as the difference of two terms
     that each diverge like 1/cos(dip).  Between |cos dip| ~ 1e-5 and 1e-4 that
     cancellation used to destroy the result (45% wrong at 89.999, 16600% and
-    sign-flipped at 89.9999) -- a band roughly 100x wider than the snap band
-    where the gradient was simply zero."""
+    sign-flipped at 89.9999) -- a band roughly 100x wider than the band
+    |cos(dip)| < 1e-6, rounded to vertical then, where the gradient was simply
+    zero."""
     device = torch.device("cpu")
     coords = make_coords(device, with_z=with_z)
     reference = _ad_grad(okada, coords, make_params(device, dip=89.5), "dip")
@@ -206,27 +221,16 @@ def test_gradient_on_the_extension_of_a_fault_edge(okada, dip, x, y, z):
     if z is not None:
         coords["z"] = T([z])
     params = {k: T(v) for k, v in dict(EDGE_FAULT, dip=dip).items()}
-    vertical = dip == 90.0
     for name in PARAM_NAMES:
-        if vertical and name == "dip":
-            continue        # a finite difference would cross the snap band at dip=90
-        ad = _ad_grad(okada, coords, params, name)
-        fd = _fd_grad(okada, coords, params, name)
-        if vertical:
-            # Loose: the known near-vertical limitation, see
-            # test_non_dip_gradients_on_a_vertical_fault.  The bug this guards
-            # against is a gradient of zero, or wrong by tens of percent.
-            assert abs(ad - fd) < 1e-2 * max(abs(fd), abs(ad), 1e-12), \
-                f"d/d({name}): AD={ad!r} vs FD={fd!r}"
-        else:
-            _assert_close(ad, fd, f"d/d({name})")
+        _assert_close(_ad_grad(okada, coords, params, name),
+                      _fd_grad(okada, coords, params, name), f"d/d({name})")
 
 
 # In the plane of the fault *and* level with one of its ends (XI = Q = 0) both
 # arguments of the arctangent in A5 / AI4 vanish.  The station is regular, but
 # reverse mode returned nan there, and forward mode (like a mere zero derivative
 # for sqrt(XI**2 + Q**2)) a finite but wrong derivative along the strike: by
-# O(1) for an inclined fault, by a factor 1/DIP_GRAD_FLOOR for a vertical one.
+# O(1) for an inclined fault, by a factor 1000 for a vertical one.
 # With an oblique strike the line is reached only to rounding; the gradient must
 # not depend on that.
 END_LINE_CASES = [(dip, strike, along, z)
@@ -248,27 +252,18 @@ def test_gradient_in_the_fault_plane_level_with_a_fault_end(okada, dip, strike, 
         coords["z"] = T([z])
     params = {k: T(v) for k, v in dict(EDGE_FAULT, dip=dip, strike=strike).items()}
     for name in PARAM_NAMES:
-        if vertical and name == "dip":
-            continue        # a finite difference would cross the snap band at dip=90
         fd = _fd_grad(okada, coords, params, name)
         g = okada.gradient(coords, params, arg=name, compute_strain=False)
         for mode, ad in (("reverse", _ad_grad(okada, coords, params, name)),
                          ("forward", float((g[0] + 2.0 * g[1] + 3.0 * g[2]).sum()))):
-            if vertical:
-                # Loose, as above; absolute where the derivative nearly vanishes.
-                assert abs(ad - fd) < 1e-2 * max(abs(fd), abs(ad), 1e-2), \
-                    f"d/d({name}) {mode}: AD={ad!r} vs FD={fd!r}"
-            else:
-                _assert_close(ad, fd, f"d/d({name}) {mode}")
+            _assert_close(ad, fd, f"d/d({name}) {mode}")
 
 
 # On the along-strike extension of the trace of a surface rupture (ET = Q = 0), ET
 # and Q used to be zero only up to rounding, and the derivatives at the two XI
 # corners, ~1/distance to that line, did not cancel: the gradient was off by up to
 # 100%, depending on how y*cos(dip) etc. happened to round.
-# (Vertical faults are left out: there the known DIP_GRAD_FLOOR error, README Remark
-# 4, reaches 2% of a small derivative one kilometre off the fault end.)
-TRACE_LINE_CASES = [(dip, strike, along) for dip in (20.0, 45.0) for strike in (0.0, 30.0)
+TRACE_LINE_CASES = [(dip, strike, along) for dip in (20.0, 45.0, 90.0) for strike in (0.0, 30.0)
                     for along in (-100.0, -10.0, 11.0)]
 
 
@@ -282,7 +277,10 @@ def test_gradient_on_the_extension_of_a_surface_trace(okada, dip, strike, along,
         coords["z"] = T([z])
     params = {k: T(v) for k, v in dict(EDGE_FAULT, dip=dip, strike=strike, depth=0.0).items()}
     for name in PARAM_NAMES:
-        fd = _fd_grad(okada, coords, params, name)
+        # depth = 0: the fault reaches the surface, and depth < 0 is flagged
+        # (IRET = 2, zero output), so the difference must not step upwards.
+        fd = (_fd_grad_into_the_medium if name == "depth" else _fd_grad)(
+            okada, coords, params, name)
         g = okada.gradient(coords, params, arg=name, compute_strain=False)
         for mode, ad in (("reverse", _ad_grad(okada, coords, params, name)),
                          ("forward", float((g[0] + 2.0 * g[1] + 3.0 * g[2]).sum()))):
@@ -290,36 +288,31 @@ def test_gradient_on_the_extension_of_a_surface_trace(okada, dip, strike, along,
                 f"d/d({name}) {mode}: AD={ad!r} vs FD={fd!r}"
 
 
-@pytest.mark.xfail(strict=True, reason="known limitation near a vertical fault "
-                   "(README, Remark 4): gradients good to about 1e-3")
 @pytest.mark.parametrize("with_z", [False, True], ids=["surface", "depth"])
 def test_non_dip_gradients_on_a_vertical_fault(okada, with_z):
-    """Near dip=90 the A-, B- and C-terms take their whole derivative from the
-    inclined formula at a dip rotated DIP_GRAD_FLOOR away, so every parameter is
-    off by about 1e-3 (surface) or 1e-4 (depth), up to 1% next to the plane of
-    the fault.  Extrapolating from two rotations would bring this to about 1e-6
-    but costs 10-30% on every evaluation, so it was not adopted."""
+    """Until v0.2.2, near dip=90 the A-, B- and C-terms took their whole
+    derivative from the inclined formula at a dip rotated 1e-3 rad away, so every
+    parameter was off by about 1e-3 (surface) or 1e-4 (depth), up to 1% next to
+    the plane of the fault.  The formulae are now exact there."""
     device = torch.device("cpu")
     coords = make_coords(device, with_z=with_z)
     params = make_params(device, dip=90.0)
     for name in PARAM_NAMES:
-        if name != "dip":
-            _assert_close(_ad_grad(okada, coords, params, name),
-                          _fd_grad(okada, coords, params, name), f"d/d({name}) at dip=90")
+        _assert_close(_ad_grad(okada, coords, params, name),
+                      _fd_grad(okada, coords, params, name), f"d/d({name}) at dip=90")
+
+
+CONTINUATION_TOL = 1e-10
 
 
 @pytest.mark.parametrize("with_z", [False, True], ids=["surface", "depth"])
-def test_gradients_inside_the_surrogate_zone_continue_those_outside(okada, with_z):
-    """Below |cos(dip)| = DIP_GRAD_FLOOR every derivative comes from the surrogate.
-    The gradient is a smooth function of cos(dip), so a polynomial fitted to the
-    gradients just outside the zone, where the inclined formulae are accurate,
-    predicts those inside it.  A finite difference cannot check this: the values
-    there lose digits to the same 1/cos(dip) cancellation.  For the same reason
-    1e-6 < |cos(dip)| < 1e-4 is left out: the values themselves, and with them
-    d/d(rake) and d/d(slip), are good to only about eps/cos(dip)**2 there.
-
-    The tolerance is the known limitation (README, Remark 4), about 1e-3; this
-    guards against it getting worse."""
+def test_gradients_near_vertical_continue_those_further_out(okada, with_z):
+    """The gradient is a smooth function of cos(dip), so a polynomial fitted to
+    the gradients at 2e-3 <= |cos(dip)| <= 1e-2 predicts those closer to vertical.
+    Until v0.2.2 every derivative below |cos(dip)| = 1e-3 came from a surrogate
+    (good to about 1e-3), and the values lost digits to a 1/cos(dip)
+    cancellation between 1e-6 and 1e-4; the formulae now hold there.  The
+    tolerance covers the extrapolation error of the polynomial (measured 5e-12)."""
     device = torch.device("cpu")
     coords = make_coords(device, with_z=with_z)
 
@@ -331,11 +324,11 @@ def test_gradients_inside_the_surrogate_zone_continue_those_outside(okada, with_
 
     nodes = np.array([2e-3, 4e-3, 6e-3, 8e-3, 1e-2])
     coef = np.polyfit(nodes, np.stack([gradients(c) for c in nodes]), len(nodes) - 1)
-    for cos_dip in (9e-4, 1e-4, 0.0):
+    for cos_dip in (9e-4, 1e-4, 1e-5, 1e-6, 1e-9, 0.0):
         got, ref = gradients(cos_dip), np.polyval(coef, cos_dip)
         for name, a, b in zip(PARAM_NAMES, got, ref):
             err = abs(a - b) / max(abs(a), abs(b), 1e-12)
-            assert err < 2e-3, f"d/d({name}) at cos(dip)={cos_dip}: {a!r} vs {b!r} (rel. err {err:.3e})"
+            assert err < CONTINUATION_TOL, f"d/d({name}) at cos(dip)={cos_dip}: {a!r} vs {b!r} (rel. err {err:.3e})"
 
 def test_source_parameters_can_be_vmapped(okada):
     """A-4 regression.  Batching over source parameters is what makes multi-fault
@@ -351,3 +344,131 @@ def test_source_parameters_can_be_vmapped(okada):
 
     out = vmap(f)(torch.tensor([70.0, 80.0, 90.0]))
     assert out.shape[0] == 3
+
+
+# ---------------------------------------------------------------------------
+# v0.3.0: the outputs of gradient()/hessian() stay in the autograd graph
+# ---------------------------------------------------------------------------
+def _leaves(params, coords):
+    p = {k: v.clone().detach().requires_grad_(True) for k, v in params.items()}
+    c = {k: v.clone().detach().requires_grad_(True) for k, v in coords.items()}
+    return p, c
+
+
+def _weighted(outputs):
+    """A scalar of all outputs with unequal weights, so no component cancels."""
+    return sum((o * (1.0 + 0.1 * i)).pow(2).sum() for i, o in enumerate(outputs))
+
+
+@pytest.mark.parametrize("with_z", [False, True], ids=["surface", "depth"])
+@pytest.mark.parametrize("arg", ["depth", "dip", "slip"])
+def test_parameter_gradient_backpropagates_to_every_input(okada, with_z, arg):
+    """gradient(arg=<parameter>) used to detach params[arg], so a loss built
+    from its output gave params[arg].grad = None (the other inputs were fine).
+
+    Reference: the same Jacobian by reverse mode (torch.autograd.functional,
+    create_graph=True), and central differences for d(loss)/d(params[arg])."""
+    device = torch.device("cpu")
+    coords, params = make_coords(device, with_z=with_z, n=3), make_params(device)
+
+    p, c = _leaves(params, coords)
+    loss = _weighted(okada.gradient(c, p, arg, compute_strain=False))
+    loss.backward()
+    assert p[arg].grad is not None, f"params[{arg!r}] is cut off from the graph"
+
+    q, d = _leaves(params, coords)
+
+    def u_of(v):
+        return tuple(okada.compute(d, dict(q, **{arg: v}), compute_strain=False))
+
+    jac = torch.autograd.functional.jacobian(u_of, q[arg], create_graph=True)
+    _weighted(jac).backward()
+    def grad(t):   # reverse mode leaves .grad unset where u is linear (slip)
+        return torch.zeros_like(t) if t.grad is None else t.grad
+
+    for k in params:
+        assert torch.allclose(grad(p[k]), grad(q[k]), rtol=1e-10, atol=1e-20), k
+    for k in coords:
+        assert torch.allclose(grad(c[k]), grad(d[k]), rtol=1e-10, atol=1e-20), k
+
+    def loss_at(v):
+        q = {k: x.clone() for k, x in params.items()}
+        q[arg] = torch.full_like(q[arg], v)
+        return _weighted(okada.gradient(coords, q, arg, compute_strain=False)).item()
+
+    v0 = params[arg].item()
+    h = 1e-5 * max(abs(v0), 1.0)
+    fd = (loss_at(v0 + h) - loss_at(v0 - h)) / (2 * h)
+    assert abs(p[arg].grad.item() - fd) <= FD_TOL * max(abs(fd), 1e-12)
+
+
+@pytest.mark.parametrize("arg1,arg2", [("depth", "dip"), ("dip", "dip")])
+def test_parameter_hessian_backpropagates_to_every_input(okada, arg1, arg2):
+    device = torch.device("cpu")
+    coords, params = make_coords(device, with_z=True, n=3), make_params(device)
+    p, c = _leaves(params, coords)
+    _weighted(okada.hessian(c, p, arg1, arg2, compute_strain=False)).backward()
+    assert all(p[k].grad is not None for k in params)
+    assert c["x"].grad is not None
+
+    def loss_at(name, v):
+        q = {k: x.clone() for k, x in params.items()}
+        q[name] = torch.full_like(q[name], v)
+        return _weighted(okada.hessian(coords, q, arg1, arg2, compute_strain=False)).item()
+
+    for name in sorted({arg1, arg2, "slip"}):
+        v0 = params[name].item()
+        h = 1e-5 * max(abs(v0), 1.0)
+        fd = (loss_at(name, v0 + h) - loss_at(name, v0 - h)) / (2 * h)
+        assert abs(p[name].grad.item() - fd) <= FD_TOL * max(abs(fd), 1e-12), name
+
+
+def test_mixed_coordinate_parameter_derivatives_come_from_gradient(okada):
+    """What hessian() refers to for a coordinate x parameter pair: the strain
+    outputs of gradient(arg=<parameter>) equal d/d(param) of d u / d x."""
+    device = torch.device("cpu")
+    coords, params = make_coords(device, with_z=True, n=3), make_params(device)
+    via_gradient = okada.gradient(coords, params, "depth", compute_strain=True)[3:6]
+    v0 = params["depth"].item()
+    h = 1e-5 * v0
+
+    def ux_x(v):   # d(ux, uy, uz)/dx from AD in x
+        q = dict(params, depth=torch.tensor(v, dtype=torch.float64))
+        return torch.stack(okada.gradient(coords, q, "x", compute_strain=False))
+
+    fd = (ux_x(v0 + h) - ux_x(v0 - h)) / (2 * h)
+    got = torch.stack(via_gradient)
+    assert torch.allclose(got, fd, rtol=1e-5, atol=1e-5 * fd.abs().max().item())
+
+
+# ---------------------------------------------------------------------------
+# v0.3.0: a tensor Poisson's ratio
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("with_z", [False, True], ids=["surface", "depth"])
+def test_nu_can_be_a_vmap_batch_dimension(okada, with_z):
+    """float(nu) used to fail under vmap ('calling .item() on a Tensor')."""
+    from torch.func import vmap
+    device = torch.device("cpu")
+    coords, params = make_coords(device, with_z=with_z, n=3), make_params(device)
+    nus = torch.tensor([0.2, 0.25, 0.3], dtype=torch.float64)
+    out = vmap(lambda nu: torch.stack(okada.compute(coords, params, nu=nu)))(nus)
+    for i, nu in enumerate(nus.tolist()):
+        ref = torch.stack(okada.compute(coords, params, nu=nu))
+        assert torch.allclose(out[i], ref, rtol=1e-13, atol=1e-18)
+
+
+@pytest.mark.parametrize("with_z", [False, True], ids=["surface", "depth"])
+def test_nu_gradient_matches_finite_differences(okada, with_z):
+    """With strains, so that the surface-only uzz = -(uxx + uyy) nu / (1 - nu)
+    is part of the derivative."""
+    device = torch.device("cpu")
+    coords, params = make_coords(device, with_z=with_z, n=3), make_params(device)
+
+    def loss(nu):
+        return _weighted(okada.compute(coords, params, compute_strain=True, nu=nu))
+
+    nu = torch.tensor(0.25, dtype=torch.float64, requires_grad=True)
+    loss(nu).backward()
+    h = 1e-6
+    fd = (loss(0.25 + h).item() - loss(0.25 - h).item()) / (2 * h)
+    assert abs(nu.grad.item() - fd) <= FD_TOL * abs(fd)

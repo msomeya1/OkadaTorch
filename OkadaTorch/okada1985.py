@@ -1,5 +1,5 @@
 import torch
-from .utils import (PI2, _SRECTG, _as_tensor_like, _blank_where, _dip_shift,
+from .utils import (PI2, _SRECTG, _as_tensor_like, _blank_where,
                     _dummy_where, _is_edge, _length_scale, _on_fault_edge, _snap_offset)
 
 
@@ -19,7 +19,7 @@ def SPOINT(ALP, X, Y, D, SD, CD, DISL1, DISL2, DISL3,
         Source depth.
     SD, CD : float or torch.Tensor
         Sine, cosine of dip-angle. 
-        (CD=0.0, SD=+/-1.0 should be given for vertical fault.)
+        Any dip, vertical included (no special values are needed there).
     DISL1, DISL2, DISL3 : float or torch.Tensor
         Strike-, dip- and tensile-dislocation.
     compute_strain : bool, default True
@@ -194,7 +194,7 @@ def SRECTF(ALP, X, Y, DEP, AL, AW, SD, CD, DISL1, DISL2, DISL3,
         Length and width of fault.
     SD, CD : float or torch.Tensor
         Sin, Cosine of dip-angle. 
-        (CD=0.0, SD=+/-1.0 should be given for vertical fault.)
+        Any dip, vertical included (no special values are needed there).
     DISL1, DISL2, DISL3 : float or torch.Tensor
         Strike-, dip- and tensile-dislocation.
     compute_strain : bool, default True
@@ -264,8 +264,6 @@ def SRECTF(ALP, X, Y, DEP, AL, AW, SD, CD, DISL1, DISL2, DISL3,
     xi_line = eps * torch.where(X < 0.0, X, (X - AL).clamp(min=0.0))**2
     et_line = eps * torch.maximum(P, P - AW).clamp(max=0.0)**2
 
-    dip_shift = _dip_shift(_as_tensor_like(SD, X), _as_tensor_like(CD, X))
-
     for K in [1, 2]:
         ET = (P if (K == 1) else P - AW) + det[K - 1]
         for J in [1, 2]:
@@ -277,7 +275,7 @@ def SRECTF(ALP, X, Y, DEP, AL, AW, SD, CD, DISL1, DISL2, DISL3,
 
             DU = _SRECTG(
                 ALP, XI_s, ET_s, Q_s, SD, CD, DISL1, DISL2, DISL3, compute_strain,
-                xi_line, et_line, dip_shift
+                xi_line, et_line
             )
 
             for I in range(N_variable):

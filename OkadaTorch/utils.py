@@ -1,3 +1,4 @@
+import math
 from typing import NamedTuple
 
 import torch
@@ -17,11 +18,6 @@ PI2 = 2.0 * torch.pi
 # 1e4 works out to 1.2e-3 there, which snaps coordinates over hundreds of metres
 # on a 200 km fault and costs three digits of accuracy.
 REL_EPS_FACTOR = 1.0e2
-EPS_DIP = 1.0e-6         # |cos(dip)| below this selects the vertical-fault formulae
-# Below this the inclined-fault formulae keep their value but lose their
-# derivative to a cancellation between two 1/cos(dip) terms; `_surrogate_grad`
-# supplies it instead.
-DIP_GRAD_FLOOR = 1.0e-3
 
 
 def _rel_eps(reference):
@@ -102,105 +98,200 @@ def _safe_log(value, keep, fill=0.0):
     return torch.where(keep, torch.log(safe), torch.full_like(safe, fill))
 
 
-def _dip_shift(SD, CD, delta=DIP_GRAD_FLOOR):
-    """cos and sin of the *constant* angle by which `_dip_offset` rotates (SD, CD).
+# --- one formula for every dip ------------------------------------------------
+# Okada's inclined-fault forms of the A/B/C (1985) and AI/AJ/AK (1992) terms
+# divide by cos(dip), up to 1/cos**3, and the divergences cancel between terms,
+# which loses all precision near a vertical fault (and the derivative in dip
+# even sooner).  The forms below are the same functions without the division,
+# valid for every dip, cos(dip) = 0 included, so there is no separate
+# vertical-fault branch and no rounding of a near-vertical dip.  With
+# s = |sin(dip)|, c = cos(dip),
+#   k = c / (1 + s),  w = Q + k ET',  v = ET' - k Q,  t = -c w / (R + ET'),
+#   Q1 = R + ET' - k Q,  u = -k XI / Q1,
+# (ET' = sigma ET, sigma = sign(sin(dip)); see `_regular_terms`), and
+#   L1(t) = (log1p(t) - t) / t**2,   L(t) = log1p(t) / t,
+#   T2(u) = (atan(u) - u) / u**3,    T(u) = atan(u) / u,
+# all finite at t = 0, u = 0.  A5, A1 and AI4 differ from Okada's by a term
+# that does not depend on ET (A5 carries +-pi/c per corner in Okada's form);
+# it cancels between the two ET corners, so the per-corner values differ but
+# the displacements and strains do not.
+#
+# Series of T2 and L1 (see `_T2_T`, `_L1_L`) for small arguments: the direct
+# forms cancel there, and each derivative loses another digit or so.  The
+# switches are where the direct forms are good to ~1e-15 (float64) in the value
+# and the first two derivatives; the number of terms is what the series needs
+# at the switch for AUX_TOL (float64) or AUX_TOL32.
+AUX_SWITCH_T2 = 0.2      # |u| below this: series for T2(u) = (atan(u) - u) / u**3
+AUX_SWITCH_L1 = 0.1      # |z| below this: series for S3(z), z = t / (2 + t)
+AUX_TOL = 1.0e-13
+AUX_TOL32 = 3.0e-8
 
-    The sign is chosen so the rotation always moves away from cos(dip) = 0.
+
+def _n_terms(dtype, x_max):
+    """Number of series terms for truncation error AUX_TOL (float64) at x_max."""
+    tol = AUX_TOL if dtype == torch.float64 else AUX_TOL32
+    return max(1, math.ceil(math.log(tol) / math.log(x_max)))
+
+
+def _T2_T(u):
+    """T2(u) = (atan(u) - u) / u**3 and T(u) = atan(u) / u, both finite at 0.
+
+    Series below |u| = AUX_SWITCH_T2, direct forms above.  A compiler may
+    evaluate a comparison once per use with different rounding (see
+    `_atan_ratio`), so the guards that keep each branch finite are a factor 2
+    wider than the switch, and whichever branch is selected is valid there.
     """
-    one = torch.ones_like(CD)
-    sign_cd = torch.where(CD >= 0.0, one, -one)
-    sign_sd = torch.where(SD >= 0.0, one, -one)
-    angle = -sign_cd * sign_sd * delta            # constant w.r.t. autograd
-    return torch.cos(angle), torch.sin(angle)
+    au = torch.abs(u)
+    small = au < AUX_SWITCH_T2
+    us = torch.where(au < 2.0 * AUX_SWITCH_T2, u, torch.zeros_like(u))
+    x = us * us
+    n_t = _n_terms(u.dtype, AUX_SWITCH_T2**2)
+    ser = torch.full_like(u, (-1.0) ** n_t / (2 * n_t + 1))
+    for n in reversed(range(n_t - 1)):
+        ser = ser * x + (-1.0) ** (n + 1) / (2 * n + 3)
+    ul = torch.where(au > 0.5 * AUX_SWITCH_T2, u, torch.ones_like(u))
+    at = torch.atan(ul)
+    T2 = torch.where(small, ser, (at - ul) / ul**3)
+    T = torch.where(small, 1.0 + x * ser, at / ul)
+    return T2, T
 
 
-def _dip_offset(SD, CD, shift=None):
-    """Rotate (SD, CD) away from the vertical by a *constant* angle.
+def _L1_L(t):
+    """L1(t) = (log1p(t) - t) / t**2 and L(t) = log1p(t) / t, for t > -1.
 
-    Returns sin/cos of a dip shifted by a fixed amount, so `d(CD_off)/d(dip) =
-    -SD_off` follows from the chain rule; the shift carries no gradient itself.
-    `shift` is `_dip_shift(SD, CD)`, for a caller that has it already.
+    With z = t / (2 + t), log1p(t) = 2 atanh(z) and
+    L1 = -1/(2 + t) + 2 t / (2 + t)**3 * S3,  S3 = (atanh(z) - z) / z**3,
+    which has no cancellation; S3 is a series in z**2 for |z| < AUX_SWITCH_L1.
+    Elsewhere the direct forms.  Guards as in `_T2_T`.
     """
-    c, s = _dip_shift(SD, CD) if shift is None else shift
-    return SD * c + CD * s, CD * c - SD * s
+    tp2 = 2.0 + t
+    itp2 = 1.0 / tp2
+    z = t * itp2
+    az = torch.abs(z)
+    small = az < AUX_SWITCH_L1
+    near = az < 2.0 * AUX_SWITCH_L1
+    zero = torch.zeros_like(t)
+    zs = torch.where(near, z, zero)
+    x = zs * zs
+    n_t = _n_terms(t.dtype, AUX_SWITCH_L1**2)
+    ser = torch.full_like(t, 1.0 / (2 * n_t + 1))
+    for n in reversed(range(n_t - 1)):
+        ser = ser * x + 1.0 / (2 * n + 3)
+    ts = torch.where(near, t, zero)
+    L1s = itp2 * (2.0 * ts * itp2**2 * ser - 1.0)
+    tl = torch.where(az > 0.5 * AUX_SWITCH_L1, t, torch.ones_like(t))
+    lg = torch.log1p(tl)
+    L1 = torch.where(small, L1s, (lg - tl) / tl**2)
+    L = torch.where(small, 1.0 + ts * L1s, lg / tl)
+    return L1, L
 
 
-def _surrogate_grad(use_surrogate, value, surrogate):
-    """`value`'s value, `surrogate`'s gradient, wherever `use_surrogate` is true.
+class RegularTerms(NamedTuple):
+    sigma: Tensor     # +1 for sin(dip) >= 0, -1 below (mirror)
+    sp: Tensor        # |sin(dip)|
+    ETp: Tensor       # sigma * ET
+    reg: Tensor       # on the regular set of the (mirrored) formula
+    one_s: Tensor     # 1 + |sin(dip)|
+    K: Tensor         # cos(dip) / (1 + |sin(dip)|)
+    RE_s: Tensor      # R + ETp (a positive dummy off the regular set)
+    iRE: Tensor       # 1 / (R + ETp), 0 off the regular set
+    DLE: Tensor       # log(R + ETp), 0 off the regular set
+    W: Tensor
+    V: Tensor
+    WR: Tensor        # W / (R + ETp), 0 off the regular set
+    L1t: Tensor
+    Lt: Tensor
+    iQ1: Tensor       # 1 / Q1, 0 where Q1 = 0 or off the regular set
+    XQ1: Tensor
+    T2u: Tensor
+    a5: Tensor        # A5 / ALP of the mirrored formula, before the factor sigma
+    CD_s: Tensor      # cos(dip), 1 where it is 0
+    dA5: Tensor       # continuation of A5 where Q1 < 0 (see below)
 
-    A straight-through estimator, used near a vertical fault where the value and
-    the derivative must come from different places: the vertical-fault formula is
-    the exact limit but has no cos(dip) dependence to differentiate, while the
-    inclined one has the dependence but loses all precision computing it.
+
+def _regular_terms(XI, ET, Q, R, RET, ret_nonzero, XQ2, SD, CD):
+    """Quantities shared by the A/AI terms of `_SRECTG` and `_UB` (no 1/cos(dip)).
+
+    For sin(dip) < 0 the formula is evaluated at the mirror (ET, SD) -> (-ET, -SD)
+    and the terms are multiplied by +1 or sigma; R, Q, XI, cos(dip) and R + D
+    are unchanged by the mirror.  Everything that the A/B/C terms divide by is
+    zeroed off the regular set (Okada's singular line XI = Q = 0, ET < 0 and
+    its immediate neighbourhood, `ret_nonzero`), so those terms come out 0 there.
     """
-    # `value.detach() + (surrogate - surrogate.detach())`, not the more common
-    # `surrogate + (value - surrogate).detach()`: the second term is exactly zero
-    # here, so the forward value is bit-identical.  The other spelling leaves a
-    # rounding error of order ulp(surrogate), and |surrogate| >> |value| is the
-    # normal case.
-    return torch.where(use_surrogate,
-                       value.detach() + (surrogate - surrogate.detach()),
-                       value)
+    one = torch.ones_like(R)
+    zero = torch.zeros_like(R)
+    SD = _as_tensor_like(SD, R)
+    CD = _as_tensor_like(CD, R)
+    sigma = torch.copysign(torch.ones_like(SD), SD)
+    pos = sigma > 0.0
+    sp = sigma * SD
+    ETp = sigma * ET
+    # R + ET' for the mirror is R - ET, without cancellation for ET > 0.
+    et_pos = ET > 0.0
+    RpET = torch.where(et_pos, R + ET, one)
+    REm = torch.where(et_pos, XQ2 / RpET, R - ET)
+    reg = torch.where(pos, ret_nonzero, REm > 0.0)
+    # The denominators are guarded by their own sign, not by `reg`: a compiler
+    # may round the two uses of a mask differently (see `_atan_ratio`), and a
+    # point that `reg` selects must never have had its denominator replaced.
+    RE_raw = torch.where(pos, RET, REm)
+    RE_s = torch.where(RE_raw > 0.0, RE_raw, one)
+    iRE = torch.where(reg, 1.0 / RE_s, zero)
+    DLEp = torch.where(reg, torch.log(RE_s), zero)
+
+    one_s = 1.0 + sp
+    K = CD / one_s
+    W = Q + K * ETp
+    V = ETp - K * Q
+    WR = W * iRE
+    t = (-CD) * WR
+    L1t, Lt = _L1_L(torch.where(t > -1.0, t, zero))
+    Q1 = RE_s - K * Q
+    # Q1 < 0 happens only where cos(dip) is not small (k Q > R + ET').  The
+    # formulas stay valid there with atan(u) on its principal branch; the
+    # continuous function (2/c) atan2(-k XI, Q1) differs from that by the
+    # constant -(2 pi / c) sign(XI), added below (`dA5`).
+    q1_nonzero = Q1 != 0.0
+    iQ1 = torch.where(reg & q1_nonzero, 1.0 / torch.where(q1_nonzero, Q1, one), zero)
+    XQ1 = XI * iQ1
+    T2u, Tu = _T2_T(-K * XQ1)
+    a5 = (-2.0 / one_s) * XQ1 * Tu
+    CD_s = torch.where(CD == 0.0, torch.ones_like(CD), CD)
+    dA5 = torch.where(reg & (Q1 < 0.0), torch.sign(XI) * ((-2.0 * torch.pi) / CD_s), zero)
+    a5 = a5 + dA5
+    return RegularTerms(sigma, sp, ETp, reg, one_s, K, RE_s, iRE, DLEp, W, V, WR,
+                        L1t, Lt, iQ1, XQ1, T2u, a5, CD_s, dA5)
 
 
-def _sqrt_zero_grad(value):
-    """`sqrt(value)` whose derivative is 0, not inf, where `value` is 0."""
-    positive = value > 0.0
-    safe = torch.where(positive, value, torch.ones_like(value))
-    return torch.where(positive, torch.sqrt(safe), torch.zeros_like(value))
+def _a1_like(REG, XI, RD, Q, sign):
+    """A1 / ALP (sign = +1) or AI4 / sigma (sign = -1) of the mirrored formula.
 
-
-def _axis_term(XI, ET, X):
-    """Zero, with the XI derivative -sign(ET) where X = sqrt(XI**2 + Q**2) is 0.
-
-    At XI = Q = 0 both arguments of the arctangent of A5 / AI4 vanish and
-    `_atan_ratio` returns a zero derivative.  Near there it is
-    g(direction) - sign(ET)*XI*CD/(2*RD) + O(X**2); g cancels between the two ET
-    corners, the linear term does not.  It is zero at X = 0, so adding it changes
-    only the derivative.  This is its part that does not depend on the dip.
+    Zero off the regular set (iQ1 = 0 there).  Where Q1 < 0, the same constant
+    as in A5 through A1 = -XI/(RD c) - (s/c) A5 and AI4 = XI s/(RD c) + A5/c.
     """
-    return torch.where(X == 0.0, -torch.sign(ET) * XI, torch.zeros_like(XI))
+    K_, s_, E_, one_s = REG.K, REG.sp, REG.ETp, REG.one_s
+    if sign > 0:
+        out = (-XI * (K_ * (REG.RE_s + 2.0 * s_ * E_) + (2.0 * s_ - 1.0) * Q)
+               / (one_s * RD) * REG.iQ1
+               + 2.0 * s_ * K_ / one_s**2 * REG.XQ1**3 * REG.T2u)
+        return out - s_ / REG.CD_s * REG.dA5
+    out = (XI * ((2.0 - s_) * Q + 2.0 * K_ * E_ - K_ * (s_ + 2.0) * REG.RE_s)
+           / (one_s * RD) * REG.iQ1
+           - 2.0 * K_ / one_s**2 * REG.XQ1**3 * REG.T2u)
+    return out + REG.dA5 / REG.CD_s
 
 
-def _srectg_A_inclined(ALP, XI, ET, Q, SD, CD, R, X, RD, Y, DLE, axis):
-    """A1, A3, A4, A5 of `_SRECTG`, inclined-fault form.  `CD` must be non-zero."""
-    TD = SD / CD
-    A5 = ALP * 2.0 / CD * (_atan_ratio(
-        ET * (X + Q * CD) + X * (R + X) * SD, XI * (R + X) * CD
-    ) + axis * CD * (0.5 / RD))
-    A4 =  ALP / CD * (torch.log(RD) - SD * DLE)
-    A3 =  ALP * ( Y / RD / CD - DLE) + TD * A4
-    A1 = -ALP / CD * XI / RD         - TD * A5
-    return A1, A3, A4, A5
+def _lam_gam(REG, RD):
+    """LAM and GAM, with A4 = LAM + k DLE' and A3 = sigma (GAM - DLE'/(1 + s')).
 
-
-def _srectg_BC_inclined(ALP, XI, XI2, Q, SD, CD, RD, Y, RRD, RRE):
-    """B1, B2, C1, C3 of `_SRECTG`, inclined-fault form.  `CD` must be non-zero."""
-    TD = SD / CD
-    C1 = ALP / CD * XI * (RRD - SD * RRE)
-    C3 = ALP / CD * (Q * RRE - Y * RRD)
-    B1 = ALP / CD * (XI2 * RRD - 1.0) / RD - TD * C3
-    B2 = ALP / CD * XI * Y * RRD / RD      - TD * C1
-    return B1, B2, C1, C3
-
-
-def _ub_AI_inclined(XI, ET, Q, SD, CD, SDCD, R, X, RD, Y, ALE, axis):
-    """AI3, AI4 of `_UB`, inclined-fault form.  `CD` must be non-zero."""
-    CDCD = CD**2
-    AI4 = 1.0 / CDCD * (XI / RD * SDCD + 2.0 * (_atan_ratio(
-        ET * (X + Q * CD) + X * (R + X) * SD, XI * (R + X) * CD
-    ) + axis * CD * (0.5 / RD)))
-    AI3 = (Y * CD / RD - ALE + SD * torch.log(RD)) / CDCD
-    return AI3, AI4
-
-
-def _ub_AJK_inclined(XI, Q, SD, CD, Y, Y11, D11, AJ2, AJ5):
-    """AK1, AK3, AJ3, AJ6 of `_UB`, inclined-fault form.  `CD` must be non-zero."""
-    AK1 = XI * (D11 - Y11 * SD) / CD
-    AK3 = (Q * Y11 - Y * D11) / CD
-    AJ3 = (AK1 - AJ2 * SD) / CD
-    AJ6 = (AK3 - AJ5 * SD) / CD
-    return AK1, AK3, AJ3, AJ6
+    LAM = -(w/RE') L(t) and GAM = ET'/((1+s') RD) + s' w**2/(RD RE')
+    + s' (w/RE')**2 L1(t); 0 off the regular set.
+    """
+    WR = REG.WR
+    LAM = -WR * REG.Lt
+    GAM = (torch.where(REG.reg, REG.ETp, torch.zeros_like(REG.ETp)) / (REG.one_s * RD)
+           + REG.sp * WR * REG.W / RD + REG.sp * WR**2 * REG.L1t)
+    return LAM, GAM
 
 
 def _snap(value, scale):
@@ -259,7 +350,7 @@ def _blank_where(flag, tensors):
 
 
 def _SRECTG(ALP, XI, ET, Q, SD, CD, DISL1, DISL2, DISL3, compute_strain,
-            xi_line=0.0, et_line=0.0, dip_shift=None):
+            xi_line=0.0, et_line=0.0):
     """
     Indefinite integral of surface displacements, strains and tilts
     due to finite fault in a semi-infinite medium.
@@ -272,7 +363,7 @@ def _SRECTG(ALP, XI, ET, Q, SD, CD, DISL1, DISL2, DISL3, compute_strain,
         Fault coordinate.
     SD, CD : float or torch.Tensor
         Sin, Cosine of dip-angle. 
-        (CD=0.0, SD=+/-1.0 should be given for vertical fault.)
+        Any dip, vertical included (no special values are needed there).
     DISL1, DISL2, DISL3 : float or torch.Tensor
         Strike-, dip- and tensile-dislocation.
     compute_strain : bool
@@ -281,8 +372,6 @@ def _SRECTG(ALP, XI, ET, Q, SD, CD, DISL1, DISL2, DISL3, compute_strain,
     xi_line, et_line : float or array
         Squared distances to the lines ET = Q = 0 and XI = Q = 0 below which their
         negative extensions count as reached (see `SRECTF`).
-    dip_shift : tuple of tensor, optional
-        `_dip_shift(SD, CD)`, the same for all four corners.
 
     Returns
     -------
@@ -354,50 +443,21 @@ def _SRECTG(ALP, XI, ET, Q, SD, CD, DISL1, DISL2, DISL3, compute_strain,
 
     RRE = RE / R
 
-    # A1..A5 -- the inclined and the vertical formula are both evaluated and then
-    # selected, so that no Python-level branch depends on a tensor value.  The
-    # divisions by CD are guarded by CD_safe, which is exactly 1 wherever the
-    # vertical formula wins, so the selected values are unchanged.
-    vertical = CD == 0.0
-    CD_safe = torch.where(vertical, torch.ones_like(CD), CD)
-    X = _sqrt_zero_grad(XI2 + Q2)
-    axis = _axis_term(XI, ET, X)
+    # A, B and C terms -- one formula valid for every dip, cos(dip) = 0 included
+    # (see `_regular_terms`).  No branch on the dip: the same expressions are
+    # evaluated for an inclined and a vertical fault.
+    REG = _regular_terms(XI, ET, Q, R, RET, ret_nonzero, XQ2, SD, CD)
+    s_, E_ = REG.sp, REG.ETp
+    one_s, K_, RE_s, W, V, iRE = REG.one_s, REG.K, REG.RE_s, REG.W, REG.V, REG.iRE
+    ALPsg = ALP * REG.sigma
 
-    # INCLINED FAULT
-    TD = SD / CD_safe
-    A1_inclined, A3_inclined, A4_inclined, A5_inclined = _srectg_A_inclined(
-        ALP, XI, ET, Q, SD, CD_safe, R, X, RD, Y, DLE, axis)
-
-    # VERTICAL FAULT
-    RD2 = RD**2
-    A1_vertical = -ALP / 2.0 * XI * Q / RD2
-    A3_vertical =  ALP / 2.0 * (ET / RD + Y * Q / RD2 - DLE)
-    A4_vertical = -ALP * Q / RD
-    A5_vertical = -ALP * XI * SD / RD
-
-    A1_value = torch.where(vertical, A1_vertical, A1_inclined)
-    A3_value = torch.where(vertical, A3_vertical, A3_inclined)
-    A4_value = torch.where(vertical, A4_vertical, A4_inclined)
-    A5_value = torch.where(vertical, A5_vertical, A5_inclined)
-
-    # Near a vertical fault neither formula can supply the derivative (see
-    # `_surrogate_grad`), so it is taken from the inclined formula evaluated at a
-    # dip rotated a constant DIP_GRAD_FLOOR away from vertical.  The A-, B- and
-    # C-terms need this because they are where 1/CD appears, and therefore where
-    # the 1/CD divergences have to cancel.
-    ill_conditioned = torch.abs(CD) < DIP_GRAD_FLOOR
-    SD_off, CD_off = _dip_offset(SD, CD, dip_shift)
-    D_off  = ET * SD_off - Q * CD_off
-    Y_off  = ET * CD_off + Q * SD_off
-    RD_off = R + D_off
-    A1_surr, A3_surr, A4_surr, A5_surr = _srectg_A_inclined(
-        ALP, XI, ET, Q, SD_off, CD_off, R, X, RD_off, Y_off, DLE, axis)
-
-    A1 = _surrogate_grad(ill_conditioned, A1_value, A1_surr)
-    A3 = _surrogate_grad(ill_conditioned, A3_value, A3_surr)
-    A4 = _surrogate_grad(ill_conditioned, A4_value, A4_surr)
-    A5 = _surrogate_grad(ill_conditioned, A5_value, A5_surr)
-
+    # Mirror parity: A4, A1, C1, B1 even; A3, A5, C3, B2 odd (times sigma).
+    # All of them are zero off the regular set (iRE, iQ1 and RRDr vanish there).
+    LAM, GAM = _lam_gam(REG, RD)
+    A4 = ALP * (LAM + K_ * REG.DLE)
+    A3 = ALPsg * (GAM - REG.DLE / one_s)
+    A5 = ALPsg * REG.a5
+    A1 = ALP * _a1_like(REG, XI, RD, Q, +1)
     A2 = -ALP * DLE - A3
 
 
@@ -407,34 +467,22 @@ def _SRECTG(ALP, XI, ET, Q, SD, CD, DISL1, DISL2, DISL3, compute_strain,
         AET = (2.0 * R + ET) * RRE**2 / R
         R3 = R**3
 
-        # INCLINED FAULT
-        B1_inclined, B2_inclined, C1_inclined, C3_inclined = _srectg_BC_inclined(
-            ALP, XI, XI2, Q, SD, CD_safe, RD, Y, RRD, RRE)
-
-        # VERTICAL FAULT
-        B1_vertical = ALP / 2.0 * Q       / RD2 * (2.0 * XI2 * RRD - 1.0)
-        B2_vertical = ALP / 2.0 * XI * SD / RD2 * (2.0 * Q2  * RRD - 1.0)
-        C1_vertical = ALP * XI * Q * RRD / RD
-        C3_vertical = ALP * SD / RD * (XI2 * RRD - 1.0)
-
-        B1_value = torch.where(vertical, B1_vertical, B1_inclined)
-        B2_value = torch.where(vertical, B2_vertical, B2_inclined)
-        C1_value = torch.where(vertical, C1_vertical, C1_inclined)
-        C3_value = torch.where(vertical, C3_vertical, C3_inclined)
-
-        RRD_off = 1.0 / (R * RD_off)
-        B1_surr, B2_surr, C1_surr, C3_surr = _srectg_BC_inclined(
-            ALP, XI, XI2, Q, SD_off, CD_off, RD_off, Y_off, RRD_off, RRE)
-
-        B1 = _surrogate_grad(ill_conditioned, B1_value, B1_surr)
-        B2 = _surrogate_grad(ill_conditioned, B2_value, B2_surr)
-        C1 = _surrogate_grad(ill_conditioned, C1_value, C1_surr)
-        C3 = _surrogate_grad(ill_conditioned, C3_value, C3_surr)
+        RRDr = torch.where(REG.reg, RRD, torch.zeros_like(RRD))
+        QWV = Q * W * iRE + V                 # (Q*W + V*(R+ET')) / (R+ET')
+        C1 = XI * RRDr * (K_ + s_ * W * iRE)
+        C3 = -RRDr * QWV
+        B2 = XI * RRDr / RD * (V + s_ * K_ * W + s_**2 * W**2 * iRE + CD * Q
+                               - s_ * (s_ * E_ + RE_s) / one_s)
+        B1 = RRDr / RD * (W * (R - s_ * QWV)
+                          - (CD * (Q2 + E_ * RE_s) + s_ * Q * R) / one_s)
+        B1 = ALP * B1
+        B2 = ALPsg * B2
+        C1 = ALP * C1
+        C3 = ALPsg * C3
 
         B3 = -ALP * XI * RRE - B2
         B4 = -ALP * (CD / R + Q * SD * RRE) - B1
         C2 = ALP * (-SD / R + Q * CD * RRE) - C3
-
 
 
 
@@ -1032,6 +1080,38 @@ def _UA(XI, ET, Q, DISL1, DISL2, DISL3, C0, C2, compute_strain):
 
 
 
+def _ub_dip_terms(XI, ET, Q, R, RD, RET, XI2, Q2, SD, CD, D11=None):
+    """AI3, AI4 and (given D11 = 1/(R*RD), else None) AK1, AK3, AJ3, AJ6 of `_UB`.
+
+    The terms of `_UB` that Okada writes with 1/cos(dip), in the form of
+    `_regular_terms`: valid for every dip, vertical included.  AI4 differs from
+    Okada's by a term that does not depend on ET (see the comment above
+    `_n_terms`); AI3, AK1, AK3, AJ3 and AJ6 are the same functions (for
+    sin(dip) < 0 all six up to such a term).  `RD` is R + D, `RET` is R + ET,
+    0 where KET == 1.
+    """
+    ret_nonzero = RET > 0.0
+    REG = _regular_terms(XI, ET, Q, R, RET, ret_nonzero, XI2 + Q2, SD, CD)
+    sg, s_, E_ = REG.sigma, REG.sp, REG.ETp
+    one_s, K_, RE_s, W, V, iRE = REG.one_s, REG.K, REG.RE_s, REG.W, REG.V, REG.iRE
+    LAM, GAM = _lam_gam(REG, RD)
+    AI3 = sg * (GAM - REG.DLE / one_s)
+    AI4 = sg * _a1_like(REG, XI, RD, Q, -1)
+    if D11 is None:
+        return AI3, AI4, None, None, None, None
+
+    D11r = torch.where(REG.reg, D11, torch.zeros_like(D11))
+    QWV = Q * W * iRE + V                 # (Q*W + V*(R+ET')) / (R+ET')
+    AK1 = XI * D11r * (K_ + s_ * W * iRE)
+    AK3 = -D11r * QWV
+    AJ3 = XI * D11r / RD * ((RE_s + s_ * E_) / one_s - K_ * W - s_ * V
+                            - s_ * W**2 * iRE)
+    AJ6 = D11r / RD * ((Q * R - CD * (Q2 + E_ * RE_s)) / one_s + W * QWV
+                       + s_ * (2.0 * Q * V - W * (RE_s + E_) + CD * (W**2 + V**2)))
+    # Mirror parity: AK1, AJ3 even; AK3, AJ6 odd.
+    return AI3, AI4, AK1, sg * AK3, AJ3, sg * AJ6
+
+
 def _UB(XI, ET, Q, DISL1, DISL2, DISL3, C0, C2, compute_strain):
     """
     Displacement and strain at depth (Part-B) 
@@ -1064,43 +1144,19 @@ def _UB(XI, ET, Q, DISL1, DISL2, DISL3, C0, C2, compute_strain):
     U = [torch.zeros_like(XI) for _ in range(N_variable)]
     DU = [None] * N_variable
 
-    ALP3, SD, CD, SDSD, CDCD, SDCD = C0.ALP3, C0.SD, C0.CD, C0.SDSD, C0.CDCD, C0.SDCD
+    ALP3, SD, CD, SDSD, SDCD = C0.ALP3, C0.SD, C0.CD, C0.SDSD, C0.SDCD
     XI2, Q2, R, Y, D, TT = C2.XI2, C2.Q2, C2.R, C2.Y, C2.D, C2.TT
-    ALE, X11, Y11 = C2.ALE, C2.X11, C2.Y11
+    X11, Y11, RET = C2.X11, C2.Y11, C2.RET
         
     RD = R + D
-    RD2 = RD**2
 
-    # See the corresponding block in `_SRECTG`: both formulae are evaluated and
-    # then selected, with CD_safe == 1 wherever the vertical branch wins.
     SD = _as_tensor_like(SD, R)
     CD = _as_tensor_like(CD, R)
-    vertical = CD == 0.0
-    CD_safe = torch.where(vertical, torch.ones_like(CD), CD)
-    CDCD_safe = CD_safe**2
 
-    X = _sqrt_zero_grad(XI2 + Q2)
-    axis = _axis_term(XI, ET, X)
-    AI3_inclined, AI4_inclined = _ub_AI_inclined(
-        XI, ET, Q, SD, CD_safe, SDCD, R, X, RD, Y, ALE, axis)
-
-    AI3_vertical = (ET / RD + Y * Q / RD2 - ALE) / 2.0
-    AI4_vertical = XI * Y / RD2 / 2.0
-
-    AI3_value = torch.where(vertical, AI3_vertical, AI3_inclined)
-    AI4_value = torch.where(vertical, AI4_vertical, AI4_inclined)
-
-    # Same surrogate-gradient treatment as in `_SRECTG`.
-    ill_conditioned = torch.abs(CD) < DIP_GRAD_FLOOR
-    SD_off, CD_off = _dip_offset(SD, CD)
-    D_off  = ET * SD_off - Q * CD_off
-    Y_off  = ET * CD_off + Q * SD_off
-    RD_off = R + D_off
-    AI3_surr, AI4_surr = _ub_AI_inclined(
-        XI, ET, Q, SD_off, CD_off, SD_off * CD_off, R, X, RD_off, Y_off, ALE, axis)
-
-    AI3 = _surrogate_grad(ill_conditioned, AI3_value, AI3_surr)
-    AI4 = _surrogate_grad(ill_conditioned, AI4_value, AI4_surr)
+    # One formula for every dip; see `_ub_dip_terms`.
+    D11 = 1.0 / (R * RD) if compute_strain else None
+    AI3, AI4, AK1, AK3, AJ3, AJ6 = _ub_dip_terms(XI, ET, Q, R, RD, RET, XI2, Q2,
+                                                 SD, CD, D11)
 
     AI1 = -XI / RD * CD - AI4 * SD
     AI2 = torch.log(RD) + AI3 * SD
@@ -1112,33 +1168,8 @@ def _UB(XI, ET, Q, DISL1, DISL2, DISL3, C0, C2, compute_strain):
         R3, Y32 = C2.R3, C2.Y32
         EY, EZ, FY, FZ, GY, GZ, HY, HZ = C2.EY, C2.EZ, C2.FY, C2.FZ, C2.GY, C2.GZ, C2.HY, C2.HZ
 
-        D11 = 1.0 / (R * RD)
         AJ2 = XI * Y / RD * D11
         AJ5 = -(D + Y**2 / RD) * D11
-
-        AK1_inclined, AK3_inclined, AJ3_inclined, AJ6_inclined = _ub_AJK_inclined(
-            XI, Q, SD, CD_safe, Y, Y11, D11, AJ2, AJ5)
-
-        AK1_vertical = XI * Q / RD * D11
-        AK3_vertical = SD / RD * (XI2 * D11 - 1.0)
-        AJ3_vertical = -XI / RD2 * (Q2 * D11 - 0.5)
-        AJ6_vertical = - Y / RD2 * (XI2 * D11 - 0.5)
-
-        AK1_value = torch.where(vertical, AK1_vertical, AK1_inclined)
-        AK3_value = torch.where(vertical, AK3_vertical, AK3_inclined)
-        AJ3_value = torch.where(vertical, AJ3_vertical, AJ3_inclined)
-        AJ6_value = torch.where(vertical, AJ6_vertical, AJ6_inclined)
-
-        D11_off = 1.0 / (R * RD_off)
-        AJ2_off = XI * Y_off / RD_off * D11_off
-        AJ5_off = -(D_off + Y_off**2 / RD_off) * D11_off
-        AK1_surr, AK3_surr, AJ3_surr, AJ6_surr = _ub_AJK_inclined(
-            XI, Q, SD_off, CD_off, Y_off, Y11, D11_off, AJ2_off, AJ5_off)
-
-        AK1 = _surrogate_grad(ill_conditioned, AK1_value, AK1_surr)
-        AK3 = _surrogate_grad(ill_conditioned, AK3_value, AK3_surr)
-        AJ3 = _surrogate_grad(ill_conditioned, AJ3_value, AJ3_surr)
-        AJ6 = _surrogate_grad(ill_conditioned, AJ6_value, AJ6_surr)
 
         XY = XI * Y11
         AK2 = 1.0 / R + AK3 * SD
@@ -1377,14 +1408,10 @@ def medium_constants(ALPHA, DIP, is_degree):
         SD = torch.sin(DIP)
         CD = torch.cos(DIP)
 
-    # Snap a near-vertical dip so the rectangular formulae take their
-    # vertical-fault branch instead of dividing by a cosine of 6e-17.  On the
-    # *value* only: a plain torch.where would sever d/d(dip) here, before the
-    # kernel sees it, and nothing downstream could recover it.
-    mask = (torch.abs(CD) < EPS_DIP)
-    SD = _surrogate_grad(mask, torch.where(mask, torch.sign(SD), SD), SD)
-    CD = _surrogate_grad(mask, torch.where(mask, torch.zeros_like(CD), CD), CD)
-
+    # No rounding of a near-vertical dip: the rectangular formulae hold at and
+    # next to cos(dip) = 0 (see `_regular_terms`), and the point-source ones
+    # have no division by cos(dip).  (The original FORTRAN rounds
+    # |cos(dip)| < 1e-6 to a vertical fault.)
     SDSD, CDCD, SDCD = SD**2, CD**2, SD * CD
     return MediumConstants(
         ALP1=(1.0 - ALPHA) / 2.0,
@@ -1490,6 +1517,7 @@ class FaultGeometry(NamedTuple):
     GZ: Tensor
     HY: Tensor
     HZ: Tensor
+    RET: Tensor       # R + ET, 0 where KET == 1
 
 
 def fault_geometry(XI, ET, Q, SD, CD, KXI, KET):
@@ -1537,5 +1565,6 @@ def fault_geometry(XI, ET, Q, SD, CD, KXI, KET):
         GZ=2.0 * X11 * CD + D * Q * X32,
         HY=D * Q * X32 + XI * Q * Y32 * SD,
         HZ=Y * Q * X32 + XI * Q * Y32 * CD,
+        RET=torch.where(ket_regular, RET, torch.zeros_like(RET)),
     )
 

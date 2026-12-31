@@ -25,6 +25,29 @@ TOL = 1e-9
 CASES = [(name, tag) for name in ("SPOINT", "SRECTF", "DC3D0", "DC3D")
          for tag in ("regular", "degenerate")]
 
+# The FORTRAN rounds |cos(dip)| < 1e-6 to a vertical fault (DC3D0 / DC3D take the
+# dip in degrees; the golden data has dip = 89.9999999, |cos(dip)| = 1.7e-9).
+# OkadaTorch does not round: it computes that dip as given, which differs from
+# the vertical fault by O(|cos(dip)|).  On the rows the FORTRAN rounded
+# (0 < |cos(dip)| < 1e-6) the reference therefore describes a vertical fault,
+# and OkadaTorch is given the vertical dip (+-90 degrees, the sign of sin(dip))
+# to compare against it.  The golden data itself is unchanged.  SPOINT and
+# SRECTF take sin and cos directly, and their golden inputs are already exactly
+# vertical (cos = 0) there.
+DIP_COLUMN = {"DC3D0": 5, "DC3D": 5}
+
+
+def _as_fortran_dips(name, args):
+    """`args` with the dips the FORTRAN rounds to vertical replaced by +-90 degrees."""
+    if name not in DIP_COLUMN:
+        return args
+    args = np.array(args, dtype=np.float64, copy=True)
+    dip = args[:, DIP_COLUMN[name]]
+    cd, sd = np.cos(np.radians(dip)), np.sin(np.radians(dip))
+    rounded = (np.abs(cd) > 0.0) & (np.abs(cd) < 1e-6)
+    args[rounded, DIP_COLUMN[name]] = 90.0 * np.sign(sd[rounded])
+    return args
+
 
 def _call(name, args, device, dtype):
     a = [torch.tensor(float(v), device=device, dtype=dtype) for v in args]
@@ -44,7 +67,7 @@ def test_matches_original_fortran(fortran_golden, name, tag):
     # is checked separately by test_gpu_agrees_with_cpu.
     device = torch.device("cpu")
     key = f"{name}_{tag}"
-    args = fortran_golden[key + "_args"]
+    args = _as_fortran_dips(name, fortran_golden[key + "_args"])
     ref = fortran_golden[key + "_out"]
     iret = fortran_golden[key + "_iret"]
 
@@ -108,7 +131,8 @@ def test_iret_flags_agree_with_fortran(fortran_golden):
     for name, fn in (("DC3D0", DC3D0), ("DC3D", DC3D)):
         for tag in ("regular", "degenerate"):
             key = f"{name}_{tag}"
-            args, ref_iret = fortran_golden[key + "_args"], fortran_golden[key + "_iret"]
+            args = _as_fortran_dips(name, fortran_golden[key + "_args"])
+            ref_iret = fortran_golden[key + "_iret"]
             got = []
             for row in args:
                 a = [torch.tensor(float(v), device=device, dtype=torch.float64) for v in row]

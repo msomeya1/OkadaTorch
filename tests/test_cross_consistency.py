@@ -22,11 +22,15 @@ TOL_STRAIN_VS_AD = 1e-10
 @pytest.mark.parametrize("origin", ["topleft", "center"])
 def test_surface_1985_matches_depth_1992_at_z0(okada, device, rect, origin):
     coords = make_coords(device)
-    params = make_params(device, rect=rect)
+    # make_params' rectangle, centred at 6.5 km depth, would reach 12.8 km above
+    # the surface and be flagged (IRET = 2, all zero) -- a vacuous comparison.
+    over = dict(depth=30.0) if (rect and origin == "center") else {}
+    params = make_params(device, rect=rect, **over)
     coords_z = dict(coords, z=torch.zeros_like(coords["x"]))
 
     a = okada.compute(coords, params, compute_strain=True, fault_origin=origin)
     b = okada.compute(coords_z, params, compute_strain=True, fault_origin=origin)
+    assert any(torch.any(u != 0.0) for u in a)
 
     names = "ux uy uz uxx uyx uzx uxy uyy uzy uxz uyz uzz".split()
     for n, u, v in zip(names, a, b):
@@ -138,22 +142,6 @@ class TestWrapperSnapshot:
             got = torch.stack(okada.compute(coords, params, **kw)).detach().cpu().numpy()
             err = rel_err(got, wrapper_golden[name]).max()
             assert err < 1e-11, f"{name}: wrapper output drifted by {err:.3e}"
-
-
-def test_surrogate_gradient_does_not_perturb_the_value():
-    """A-3 uses a straight-through estimator near a vertical fault.  It must be
-    bit-exact in the forward direction -- the surrogate can be orders of
-    magnitude larger than the value it stands in for, so a naive spelling would
-    leave a visible rounding error."""
-    from OkadaTorch.utils import _surrogate_grad
-    value = torch.tensor([1.0, 2.5, -3.75e-8], dtype=torch.float64)
-    surrogate = torch.tensor([1e9, -4e7, 6.0], dtype=torch.float64, requires_grad=True)
-    use = torch.tensor([True, True, False])
-    out = _surrogate_grad(use, value, surrogate)
-    assert torch.equal(out, value), "the straight-through estimator changed the value"
-    out.sum().backward()
-    assert surrogate.grad.tolist() == [1.0, 1.0, 0.0], \
-        "the gradient must come from the surrogate exactly where it is used"
 
 
 # ---------------------------------------------------------------------------

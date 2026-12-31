@@ -53,7 +53,7 @@ Here, their common arguments, `coords`, `params`, `compute_strain`, `is_degree`,
 `coords` is a Python dictionary that stores the coordinates of stations.
 Allowed keys are `"x"`, `"y"`, `"z"` and the corresponding values are `torch.Tensor`s representing the coordinates of the stations. 
 In this coordinate system, x is east, y is north, and z is upward.
-`z` must be non-positive. A positive `z` is **not** an error: the station is flagged with `IRET = 2` and returned as zero, exactly as the original FORTRAN does. See [Return codes](#return-codes).
+`z` must be non-positive. A positive `z` is **not** an error: the station is flagged with `IRET = 2` and returned as zero, exactly as the original FORTRAN does. A source above the surface is reported the same way, at every station. See [Return codes](#return-codes).
 
 
 
@@ -113,6 +113,12 @@ Poisson's ratio of the assumed medium. Default value is 0.25, which means Poisso
 Must satisfy `-1 < nu < 0.5`, the range in which the elastic energy is positive
 definite. `nu = 0.5` is the incompressible limit, where the Okada (1985) medium
 constant `1 - 2*nu` vanishes.
+
+`nu` may also be a 0-dim `torch.Tensor`, for example one that requires grad (to
+estimate it) or a batch dimension of `torch.func.vmap`. **A tensor `nu` is not
+range-checked**: reading its value would fail under `vmap`, break the
+`torch.compile` graph, and force a host synchronisation on CUDA. Only a plain
+Python number is checked.
 
 
 
@@ -292,10 +298,24 @@ out, iret = okada.compute(coords, params, compute_strain=False, return_iret=True
 | ------ | ------- |
 | 0 | normal |
 | 1 | singular: the station coincides with the source, or lies on a fault edge |
-| 2 | a positive `z` was given |
+| 2 | the station or the source is above the surface: a positive `z` was given, or the source's shallowest point is above `z = 0` |
 
 For flagged stations, outputs are **exactly zero**, so without the flag they are
 indistinguishable from a station whose displacement genuinely vanishes.
+
+A source above the surface flags **every** station with `IRET = 2`. That is a
+point source with a negative `"depth"`, or a rectangle with either of its
+along-dip edges above the surface (with `sin(dip) < 0` the edge called "lower"
+is the shallower one; both are checked, whichever `fault_origin` is used). Such
+a source used to give NaN at isolated stations with `IRET = 0` and physically
+meaningless values elsewhere. A fault that just reaches the surface is computed
+as usual; the comparison allows for rounding relative to the fault's size, so
+that for example `fault_origin="center"` with `depth = width/2 * sin(dip)` is
+not flagged. The check is made with tensor operations only, so it works per
+source under `torch.func.vmap`, keeps `torch.compile` to one graph, and the
+gradient stays finite (zero) for a flagged source.
+The low-level functions `SPOINT`, `SRECTF`, `DC3D0` and `DC3D` do not check the
+source depth; only `OkadaWrapper` does.
 
 
 
@@ -310,14 +330,23 @@ Invalid input raises `ValueError` (not `AssertionError`). The checks are:
 - `"inflation"` only for a point source with `"z"`
 - `fault_origin` is `"topleft"` or `"center"` (checked even for a point source,
   where it is otherwise ignored, so that a typo cannot pass unnoticed)
-- `-1 < nu < 0.5`
+- every value of `params` is a scalar (0-dim); for several sources, see
+  [Multiple sources](#multiple-sources)
+- `-1 < nu < 0.5`, when `nu` is a Python number (a tensor `nu` is not checked;
+  see [`nu`](#nu))
 - one device across all inputs
+- floating-point tensors are `float32` or `float64`: `float16`, `bfloat16` and
+  complex tensors are rejected (in half precision the formulae lose the
+  displacements by tens of percent, or entirely)
 
 Dtypes need not match: they are promoted to the widest one supplied, as in any
-torch expression. If every tensor supplied is an integer (or boolean) tensor, the
-default floating dtype (`torch.get_default_dtype()`) is used instead, so that a
-parameter such as `depth=2.9` is not truncated. `float32` throughout is accepted
-but warns.
+torch expression. Tensors, NumPy arrays and NumPy scalars take part in this (a
+float64 NumPy array gives a float64 result, as `torch.as_tensor` would); plain
+Python numbers do not, and when nothing but Python numbers is given the default
+floating dtype (`torch.get_default_dtype()`) is used. If every input that takes
+part is an integer (or boolean), the default floating dtype is used instead, so
+that a parameter such as `depth=2.9` is not truncated. `float32` throughout is
+accepted but warns.
 
 
 
@@ -331,6 +360,8 @@ but warns.
 
 Calculate gradient with respect to specified `arg` (one of coordinates or parameters) at the stations, given the source parameters.
 PyTorch's function `jacfwd` is used internally.
+The result stays in the autograd graph of every input, `params[arg]` included,
+so a loss built from it can be back-propagated (the same holds for `hessian`).
 
 > [!NOTE]
 > Only a single `arg` can be specified.
@@ -431,8 +462,11 @@ We have prepared a [notebook](../4_OkadaWrapper_gradient.ipynb) to test the `gra
 Calculate hessian (2nd-order derivatives) with respect to specified `arg1` and `arg2` at the station, given the source parameters.
 PyTorch's function `jacfwd` is used internally.
 
-Theoretically, it is possible to differentiate `u` once by a spatial variable and once by a parameter.However, this is not implemented.
 **Both `arg1` and `arg2` must be variables of the same kind; both must be `coords` or both must be `params`.**
+The mixed derivatives -- once by a spatial variable and once by a parameter -- are
+available from `gradient` instead: `gradient(coords, params, arg=<parameter>, compute_strain=True)`
+returns, as its last nine outputs, the derivatives of the displacement gradient
+`[uxx, uyx, uzx, uxy, uyy, uzy, uxz, uyz, uzz]` with respect to that parameter.
 
 If `"x", "y" (, "z")` is specified as `arg1` and `arg2` (i.e., what is allowed as a key in the `coords`), the second-order spatial derivative of `u` is calculated. 
 
