@@ -226,3 +226,7 @@ This covers the PyTorch implementation in this repository and not the original N
 ## Version history
 
 See [CHANGELOG.md](CHANGELOG.md).
+
+## Use of AI tools
+
+Since version 0.2.0, Claude Code (with the Claude Fable and Opus models) has been used as a coding assistant.

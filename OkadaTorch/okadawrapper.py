@@ -159,9 +159,14 @@ def _validate(coords, params, fault_origin="topleft", nu=0.25):
     supplied = [v for mapping in (coords, params)
                 for v in mapping.values() if torch.is_tensor(v)]
     # Tensors and NumPy inputs take part in the promotion; Python numbers do not.
-    dtypes = {f"{label}[{k!r}]": d
-              for label, mapping in (("coords", coords), ("params", params))
-              for k, v in mapping.items() if (d := _input_dtype(v)) is not None}
+    # A plain loop, not a comprehension with `:=`: before Python 3.12 that makes
+    # `d` a closure cell, which torch.compile cannot trace.
+    dtypes = {}
+    for label, mapping in (("coords", coords), ("params", params)):
+        for k, v in mapping.items():
+            d = _input_dtype(v)
+            if d is not None:
+                dtypes[f"{label}[{k!r}]"] = d
 
     # Half precision and complex inputs are refused rather than promoted: a
     # float16/bfloat16 coordinate has already lost its digits before it gets
